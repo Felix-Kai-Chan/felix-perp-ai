@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from typing import Any, Optional
 
 from .api_client import ApiClient, ApiError
@@ -37,15 +38,26 @@ def _want_index() -> bool:
     return os.environ.get("AI_PRICE_INDEX", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+_MARK_CACHE: dict = {}
+_MARK_TTL = 3.0
+
+
 def _mark_snapshot(client: ApiClient) -> dict:
     """标记价走 /api/margin（约 0.2s）；不可用时退到 /api/price（约 5s）。"""
+    now = time.time()
+    key = id(client)
+    cached = _MARK_CACHE.get(key)
+    if cached and now - cached[0] < _MARK_TTL:
+        return cached[1]
     try:
         margin = client.get_json("/api/margin")
-        return {
+        out = {
             "mark_price": margin.get("mark_price"),
             "symbol": margin.get("symbol") or "BTC-PERP",
             "valid": margin.get("mark_price") is not None,
         }
+        _MARK_CACHE[key] = (now, out)
+        return out
     except ApiError:
         data = client.get_json("/api/price")
         return {
