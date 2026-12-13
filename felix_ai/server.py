@@ -129,6 +129,18 @@ def _market_snapshot(api_client: ApiClient, rules, user: str) -> Callable[[], Di
     return fetch
 
 
+def _friendly_error(exc: Exception) -> str:
+    detail = str(exc)
+    low = detail.lower()
+    if "timed out" in low or "timeout" in low:
+        return "行情服务这次响应超时了，请再说一次或稍后重试。"
+    if "cannot reach api" in low or "connection" in low:
+        return "暂时连不上行情后端，请确认 felix-perp-api 正在运行。"
+    if "http 5" in low:
+        return "行情服务内部异常，请稍后重试。"
+    return "这次没取到数据：%s" % detail[:160]
+
+
 def _describe(action: str, params: dict) -> str:
     if action == "place_order":
         return "将提交 %s %s %s @ %s（账户 %s），确认后执行" % (
@@ -289,7 +301,13 @@ def make_handler(cfg: Config, provider: LLMProvider,
                 try:
                     result = registry.dispatch(action, params, api_client)
                 except ToolError as e:
-                    return {"type": "error", "action": action, "error": str(e), "ts": ts}
+                    return {
+                        "type": "message",
+                        "action": action,
+                        "text": _friendly_error(e),
+                        "error": str(e),
+                        "ts": ts,
+                    }
                 return {
                     "type": "result",
                     "action": action,

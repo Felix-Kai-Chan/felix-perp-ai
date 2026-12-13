@@ -24,7 +24,7 @@ class ReadOnlyToolsTest(unittest.TestCase):
     def test_get_price(self) -> None:
         out = readonly.get_price(self.client)
         self.assertEqual(out["mark_price"], "44975.64539076")
-        self.assertEqual(out["index_source"], "binance")
+        self.assertEqual(out["index_source"].lower(), "binance")
         self.assertTrue(out["valid"])
 
     def test_get_account(self) -> None:

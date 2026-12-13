@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, Optional
 
@@ -32,9 +33,45 @@ def _market_symbol(data: dict) -> str:
     return raw.split("-")[0] or "BTC"
 
 
+def _want_index() -> bool:
+    return os.environ.get("AI_PRICE_INDEX", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _mark_snapshot(client: ApiClient) -> dict:
+    """标记价走 /api/margin（约 0.2s）；不可用时退到 /api/price（约 5s）。"""
+    try:
+        margin = client.get_json("/api/margin")
+        return {
+            "mark_price": margin.get("mark_price"),
+            "symbol": margin.get("symbol") or "BTC-PERP",
+            "valid": margin.get("mark_price") is not None,
+        }
+    except ApiError:
+        data = client.get_json("/api/price")
+        return {
+            "mark_price": data.get("mark_price"),
+            "symbol": data.get("symbol") or "BTC-PERP",
+            "valid": bool(data.get("valid", True)),
+        }
+
+
+def _index_snapshot(client: ApiClient) -> dict:
+    """指数价需 RPC（约 5s），默认不查；AI_PRICE_INDEX=1 时开启。"""
+    if not _want_index():
+        return {"index_price": None, "index_source": "Binance"}
+    try:
+        data = client.get_json("/api/price", timeout=6.0)
+    except ApiError:
+        return {"index_price": None, "index_source": "Binance"}
+    return {
+        "index_price": data.get("index_price"),
+        "index_source": data.get("index_source") or "Binance",
+    }
+
+
 def _get_price(client: ApiClient, symbol: Optional[str] = None) -> dict:
-    data = client.get_json("/api/price")
-    market = _market_symbol(data)
+    mark = _mark_snapshot(client)
+    market = _market_symbol(mark)
     want = (symbol or market).upper().split("-")[0]
     if want and want != market:
         return {
@@ -42,19 +79,14 @@ def _get_price(client: ApiClient, symbol: Optional[str] = None) -> dict:
             "available": False,
             "reason": "当前仅上线 %s 永续，%s 暂未开放" % (market, want),
         }
-    mark = data.get("mark_price")
-    index = data.get("index_price")
-    valid = data.get("valid")
-    if valid is None:
-        valid = mark is not None
+    index = _index_snapshot(client)
     return {
         "symbol": market,
         "available": True,
-        "mark_price": mark,
-        "index_price": index,
-        "index_source": data.get("index_source") or "Binance",
-        "valid": bool(valid),
-        "mark_price_1e18": data.get("mark_price_1e18"),
+        "mark_price": mark.get("mark_price"),
+        "index_price": index.get("index_price"),
+        "index_source": index.get("index_source") or "Binance",
+        "valid": bool(mark.get("valid")),
     }
 
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -17,11 +18,15 @@ class ApiError(RuntimeError):
 
 
 class ApiClient:
-    def __init__(self, base_url: str, timeout: float = 6.0) -> None:
+    def __init__(self, base_url: str, timeout: float | None = None) -> None:
         self.base_url = base_url.rstrip("/")
-        self.timeout = timeout
+        try:
+            self.timeout = float(os.environ.get("AI_API_TIMEOUT", "") or timeout or 12.0)
+        except ValueError:
+            self.timeout = 12.0
 
-    def get_json(self, path: str, params: dict | None = None) -> Any:
+    def get_json(self, path: str, params: dict | None = None,
+                 timeout: float | None = None) -> Any:
         url = self.base_url + path
         if params:
             pairs = []
@@ -33,7 +38,7 @@ class ApiClient:
                 url += ("&" if "?" in url else "?") + "&".join(pairs)
         req = Request(url, headers={"Accept": "application/json"})
         try:
-            with urlopen(req, timeout=self.timeout) as resp:
+            with urlopen(req, timeout=timeout or self.timeout) as resp:
                 raw = resp.read().decode("utf-8")
         except HTTPError as e:
             body = e.read().decode("utf-8", "replace")[:300]

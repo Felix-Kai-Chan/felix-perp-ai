@@ -69,7 +69,7 @@ class ServerTest(unittest.TestCase):
             ws_client.send_text(sock, "hello")
             msg = ws_client.recv_json(sock)
             self.assertEqual(msg["type"], "message")
-            self.assertIn("收到", msg["text"])
+            self.assertIn("规则模式", msg["text"])
         finally:
             ws_client.close(sock)
 

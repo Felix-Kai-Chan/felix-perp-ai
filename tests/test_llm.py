@@ -105,7 +105,7 @@ class FallbackProviderTest(unittest.TestCase):
 
     def test_reply_falls_back(self) -> None:
         p = llm.FallbackProvider(self._Boom(), MockProvider())  # type: ignore[arg-type]
-        self.assertIn("mock", p.reply("你好"))
+        self.assertIn("mock", p.reply("你好").lower())
 
 
 class BuildProviderTest(unittest.TestCase):

@@ -17,7 +17,7 @@ _ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 _BASE_RE = re.compile(r"^[A-Za-z]{2,6}$")
 _NUM_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 
-_PRICE_RE = re.compile(r"查价|价格|报价|现价|多少钱|标记价|price|mark", re.I)
+_PRICE_RE = re.compile(r"查价|价格|报价|现价|实时价|行情|币价|多少钱|多少|涨|跌|标记价|price|mark", re.I)
 _FUNDING_RE = re.compile(r"费率|资金费|funding", re.I)
 _LIQ_RE = re.compile(r"强平|liquidation|爆仓", re.I)
 _ACCOUNT_RE = re.compile(r"账户|余额|balance|account", re.I)
@@ -136,8 +136,9 @@ class MockProvider:
     def reply(self, text: str) -> str:
         body = (text or "").strip()
         if not body:
-            return ("（mock）我在。可以问：查价 / 查持仓 / 查强平 <地址> / 查余额 <地址> / 查费率；"
-                    "下单示例：下单 buy ETH 0.5 3200 <地址>；撤单示例：撤单 <order_id> <地址>。")
-        if _LIQ_RE.search(body) or _ACCOUNT_RE.search(body):
-            return "（mock）请提供 0x 开头的钱包地址，例如：查强平 0xabc...。"
-        return ("（mock）收到：%s。下单用：下单 buy ETH 0.5 3200 <地址>；撤单用：撤单 <order_id> <地址>。" % body)
+            return ("（mock 规则模式）你好，我可以查行情、持仓、强平、余额。例如：BTC 实时价格、"
+                    "查强平 0x...、下单 buy BTC 0.01 47000 0x...。")
+        if _ACCOUNT_RE.search(body) or _LIQ_RE.search(body):
+            return "（mock 规则模式）请给我 0x 开头的钱包地址，例如：查强平 0xabc...。"
+        return ("（mock 规则模式）这句我还没理解。可以试试：BTC 实时价格 / 查持仓 / "
+                "查强平 0x... / 下单 buy BTC 0.01 47000 0x...。")

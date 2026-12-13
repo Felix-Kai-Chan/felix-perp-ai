@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .. import contracts
@@ -26,22 +27,31 @@ def dispatch(action: str, params: dict, client: ApiClient) -> dict:
     raise ToolError("unknown action: %s" % action)
 
 
+def _money(value: Any) -> str:
+    if value is None:
+        return "暂无"
+    try:
+        return "%.2f" % Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return str(value)
+
+
 def summarize(action: str, result: dict[str, Any]) -> str:
     if action == "get_price":
         symbol = result.get("symbol") or "BTC"
         if not result.get("available", True):
             return str(result.get("reason") or "该市场暂未开放")
-        mark = result.get("mark_price")
+        mark = _money(result.get("mark_price"))
         index = result.get("index_price")
         source = result.get("index_source") or "Binance"
         if index is None:
             return "%s 标记价 %s（指数源 %s，指数价暂未返回）" % (symbol, mark, source)
-        return "%s 标记价 %s，指数价 %s（指数源 %s）" % (symbol, mark, index, source)
+        return "%s 标记价 %s，指数价 %s（指数源 %s）" % (symbol, mark, _money(index), source)
     if action == "get_account":
         return "余额 %s / 可用 %s（单位 %s）" % (
             result.get("balance"), result.get("available"), result.get("unit"))
     if action == "get_positions":
-        return "%d 个持仓，标记价 %s" % (result.get("count", 0), result.get("mark_price"))
+        return "%d 个持仓，标记价 %s" % (result.get("count", 0), _money(result.get("mark_price")))
     if action == "get_liquidation_price":
         rows = result.get("positions") or []
         if not rows:
