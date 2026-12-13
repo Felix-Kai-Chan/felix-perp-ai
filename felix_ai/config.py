@@ -39,7 +39,7 @@ class Config:
     gemini_api_key: str = ""
     openrouter_api_key: str = ""
     llm_model: str = ""
-    llm_timeout: float = 20.0
+    llm_timeout: float = 8.0
     alert_rules: str = ""
     alert_interval: float = 15.0
     alert_user: str = ""
@@ -64,7 +64,7 @@ def load() -> Config:
         gemini_api_key=_env("GEMINI_API_KEY"),
         openrouter_api_key=_env("OPENROUTER_API_KEY"),
         llm_model=_env("AI_LLM_MODEL"),
-        llm_timeout=_env_float("AI_LLM_TIMEOUT", 20.0),
+        llm_timeout=_env_float("AI_LLM_TIMEOUT", 8.0),
         alert_rules=_env("AI_ALERT_RULES"),
         alert_interval=_env_float("AI_ALERT_INTERVAL", 15.0),
         alert_user=_env("AI_ALERT_USER"),

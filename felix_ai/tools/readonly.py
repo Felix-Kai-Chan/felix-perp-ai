@@ -27,17 +27,32 @@ def validate_user(user: str) -> str:
     return user
 
 
-def _get_price(client: ApiClient) -> dict:
+def _market_symbol(data: dict) -> str:
+    raw = str(data.get("base") or data.get("symbol") or "BTC-PERP").upper()
+    return raw.split("-")[0] or "BTC"
+
+
+def _get_price(client: ApiClient, symbol: Optional[str] = None) -> dict:
     data = client.get_json("/api/price")
+    market = _market_symbol(data)
+    want = (symbol or market).upper().split("-")[0]
+    if want and want != market:
+        return {
+            "symbol": want,
+            "available": False,
+            "reason": "当前仅上线 %s 永续，%s 暂未开放" % (market, want),
+        }
     mark = data.get("mark_price")
     index = data.get("index_price")
     valid = data.get("valid")
     if valid is None:
         valid = mark is not None
     return {
+        "symbol": market,
+        "available": True,
         "mark_price": mark,
         "index_price": index,
-        "index_source": data.get("index_source"),
+        "index_source": data.get("index_source") or "Binance",
         "valid": bool(valid),
         "mark_price_1e18": data.get("mark_price_1e18"),
     }
@@ -112,9 +127,9 @@ def _get_funding_rate(base: Optional[str]) -> dict:
 
 # ---- 对外统一入口 ----
 
-def get_price(client: ApiClient) -> dict:
+def get_price(client: ApiClient, symbol: Optional[str] = None) -> dict:
     try:
-        return _get_price(client)
+        return _get_price(client, symbol)
     except ApiError as e:
         raise ToolError(str(e)) from e
 

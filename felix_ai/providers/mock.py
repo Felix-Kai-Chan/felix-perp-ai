@@ -23,6 +23,8 @@ _LIQ_RE = re.compile(r"强平|liquidation|爆仓", re.I)
 _ACCOUNT_RE = re.compile(r"账户|余额|balance|account", re.I)
 _POS_RE = re.compile(r"持仓|仓位|position", re.I)
 
+_SYMBOLS = ("BTC", "ETH", "SOL", "BNB", "DOGE")
+
 _SIDE_MAP = {
     "buy": "buy", "买入": "buy", "做多": "buy", "long": "buy",
     "sell": "sell", "卖出": "sell", "做空": "sell", "short": "sell",
@@ -122,7 +124,13 @@ class MockProvider:
             params = {"user": addr} if addr else {}
             return {"action": "get_positions", "params": params}
         if _PRICE_RE.search(body):
-            return {"action": "get_price", "params": {}}
+            params: dict = {}
+            upper = body.upper()
+            for sym in _SYMBOLS:
+                if sym in upper:
+                    params["symbol"] = sym
+                    break
+            return {"action": "get_price", "params": params}
         return None
 
     def reply(self, text: str) -> str:

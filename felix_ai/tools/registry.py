@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 from .. import contracts
 from . import readonly
@@ -12,9 +12,9 @@ from .readonly import ToolError
 
 def dispatch(action: str, params: dict, client: ApiClient) -> dict:
     if action in contracts.WRITE_TOOLS:
-        raise ToolError("write action %s is gated behind the confirm flow (batch3)" % action)
+        raise ToolError("write action %s is gated behind the confirm flow" % action)
     if action == "get_price":
-        return readonly.get_price(client)
+        return readonly.get_price(client, params.get("symbol"))
     if action == "get_account":
         return readonly.get_account(client, params["user"])
     if action == "get_positions":
@@ -28,12 +28,15 @@ def dispatch(action: str, params: dict, client: ApiClient) -> dict:
 
 def summarize(action: str, result: dict[str, Any]) -> str:
     if action == "get_price":
+        symbol = result.get("symbol") or "BTC"
+        if not result.get("available", True):
+            return str(result.get("reason") or "该市场暂未开放")
         mark = result.get("mark_price")
         index = result.get("index_price")
         source = result.get("index_source") or "Binance"
-        mark_s = mark if mark is not None else "暂无"
-        index_s = index if index is not None else "暂无"
-        return "标记价 %s，指数价 %s（来源 %s）" % (mark_s, index_s, source)
+        if index is None:
+            return "%s 标记价 %s（指数源 %s，指数价暂未返回）" % (symbol, mark, source)
+        return "%s 标记价 %s，指数价 %s（指数源 %s）" % (symbol, mark, index, source)
     if action == "get_account":
         return "余额 %s / 可用 %s（单位 %s）" % (
             result.get("balance"), result.get("available"), result.get("unit"))

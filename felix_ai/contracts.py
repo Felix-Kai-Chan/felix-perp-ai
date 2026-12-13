@@ -11,8 +11,8 @@ from typing import Any
 # 动作白名单：只读工具（批次2）+ 预留写动作（批次3，尚未实现执行）。
 READ_TOOLS = {
     "get_price": {
-        "description": "读取当前标记价/指数价及其有效性",
-        "params": {},
+        "description": "读取当前标记价/指数价及其有效性（symbol 可选，缺省当前唯一市场）",
+        "params": {"symbol": {"type": "string", "required": False}},
     },
     "get_account": {
         "description": "读取指定钱包的账本资金桶（余额/可用/冻结/已实现盈亏）",
