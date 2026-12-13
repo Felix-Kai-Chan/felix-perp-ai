@@ -1,4 +1,4 @@
-"""运行配置：全部来自环境变量，缺省值面向本地演示。"""
+"""配置：全部来自环境变量，带安全默认值。"""
 
 from __future__ import annotations
 
@@ -6,25 +6,43 @@ import os
 from dataclasses import dataclass
 
 
-def _int_env(name: str, default: int) -> int:
-    raw = os.getenv(name)
-    if raw is None or raw.strip() == "":
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = _env(name)
+    if not raw:
         return default
     try:
-        return int(raw)
+        return float(raw)
     except ValueError:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = _env(name).lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
 @dataclass(frozen=True)
 class Config:
-    host: str
-    port: int
-    api_base: str
-    psql_bin: str
-    dsn: str
-    require_db: bool
-    llm_provider: str
+    host: str = "0.0.0.0"
+    port: int = 8095
+    api_base: str = "http://127.0.0.1:8081"
+    dsn: str = ""
+    psql_bin: str = "psql"
+    require_db: bool = False
+    llm_provider: str = "mock"
+    gemini_api_key: str = ""
+    openrouter_api_key: str = ""
+    llm_model: str = ""
+    llm_timeout: float = 20.0
+    alert_rules: str = ""
+    alert_interval: float = 15.0
+    alert_user: str = ""
 
     def db_configured(self) -> bool:
         return bool(self.dsn)
@@ -32,11 +50,18 @@ class Config:
 
 def load() -> Config:
     return Config(
-        host=os.getenv("AI_HOST", "127.0.0.1"),
-        port=_int_env("AI_PORT", 8095),
-        api_base=os.getenv("AI_API_BASE", "http://127.0.0.1:8081").rstrip("/"),
-        psql_bin=os.getenv("AI_PSQL_BIN", "psql"),
-        dsn=(os.getenv("DATABASE_URL") or os.getenv("PG_DSN") or "").strip(),
-        require_db=os.getenv("AI_REQUIRE_DB", "0") == "1",
-        llm_provider=os.getenv("AI_LLM_PROVIDER", "mock"),
+        host=_env("AI_HOST") or "0.0.0.0",
+        port=int(_env("AI_PORT") or "8095"),
+        api_base=_env("FELIX_API_BASE") or "http://127.0.0.1:8081",
+        dsn=_env("DATABASE_URL") or _env("PG_DSN"),
+        psql_bin=_env("PSQL_BIN") or "psql",
+        require_db=_env_bool("AI_REQUIRE_DB", False),
+        llm_provider=(_env("AI_LLM_PROVIDER") or "mock").lower(),
+        gemini_api_key=_env("GEMINI_API_KEY"),
+        openrouter_api_key=_env("OPENROUTER_API_KEY"),
+        llm_model=_env("AI_LLM_MODEL"),
+        llm_timeout=_env_float("AI_LLM_TIMEOUT", 20.0),
+        alert_rules=_env("AI_ALERT_RULES"),
+        alert_interval=_env_float("AI_ALERT_INTERVAL", 15.0),
+        alert_user=_env("AI_ALERT_USER"),
     )

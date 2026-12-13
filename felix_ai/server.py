@@ -3,13 +3,14 @@
 端点：
 - GET  /healthz        健康检查
 - GET  /api/ai/tools   工具与意图 JSON 契约（白名单）
-- GET  /api/ai/intent  调试用：?text=... -> mock 意图
-- WS   /ws/chat        对话通道
+- GET  /api/ai/intent  调试用：?text=... -> 当前 provider 的意图
+- WS   /ws/chat        对话通道（含主动播报推送）
 
 WS 消息协议：
 - 纯文本 或 {"type":"chat","text":"..."}          -> 自然语言（只读直接返回；写操作生成草稿）
 - {"type":"confirm","draft_id":123}               -> 用户确认，状态机推进并执行（dry-run 执行器）
 - {"type":"cancel","draft_id":123}                -> 用户取消草稿
+- 服务端主动推送 {"type":"alert","alert":{...}}   -> 规则引擎触发的播报
 """
 
 from __future__ import annotations
@@ -18,10 +19,11 @@ import json
 import logging
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Optional, Type
+from typing import Any, Callable, Dict, Optional, Type
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, contracts, drafts, state, wsproto
+from . import __version__, contracts, drafts, wsproto
+from .alerts import AlertEngine, AlertHub, AlertPoller, parse_rules
 from .config import Config, load
 from .providers.base import LLMProvider
 from .providers.mock import MockProvider
@@ -32,9 +34,39 @@ from .tools.readonly import ToolError
 LOG = logging.getLogger("felix_ai")
 
 
+def _build_llm(cfg: Config) -> Optional[LLMProvider]:
+    """按配置构造真实 LLM；缺 key/初始化失败返回 None（由调用方降级 mock）。"""
+    kind = (cfg.llm_provider or "mock").lower()
+    if kind == "mock":
+        return None
+    from .providers.llm import GeminiProvider, OpenRouterProvider, ProviderError
+
+    try:
+        if kind == "gemini":
+            model = cfg.llm_model or "gemini-2.0-flash"
+            return GeminiProvider(cfg.gemini_api_key, model=model, timeout=cfg.llm_timeout)
+        if kind == "openrouter":
+            model = cfg.llm_model or "google/gemini-2.0-flash-001"
+            return OpenRouterProvider(cfg.openrouter_api_key, model=model, timeout=cfg.llm_timeout)
+    except ProviderError as e:
+        LOG.warning("llm provider %s unavailable: %s", kind, e)
+        return None
+    LOG.warning("unknown AI_LLM_PROVIDER=%s, falling back to mock", kind)
+    return None
+
+
 def build_provider(cfg: Config) -> LLMProvider:
-    # 批次1-3 仅有 mock；批次5 在此按 cfg.llm_provider 返回真实 Provider。
-    return MockProvider()
+    """真实 provider 优先；任何失败都降级到 mock，保证对话可用。"""
+    primary = _build_llm(cfg)
+    if primary is None:
+        return MockProvider()
+    from .providers.llm import FallbackProvider
+
+    return FallbackProvider(  # type: ignore[return-value]
+        primary,
+        MockProvider(),
+        on_error=lambda e: LOG.warning("llm fallback to mock: %s", e),
+    )
 
 
 def build_service(cfg: Config) -> drafts.DraftService:
@@ -43,6 +75,35 @@ def build_service(cfg: Config) -> drafts.DraftService:
     else:
         store = drafts.MemoryDraftStore()
     return drafts.DraftService(store, drafts.DryRunExecutor())  # type: ignore[arg-type]
+
+
+def _market_snapshot(api_client: ApiClient, rules, user: str) -> Callable[[], Dict[str, Any]]:
+    def fetch() -> Dict[str, Any]:
+        marks: Dict[str, Any] = {}
+        symbols = sorted({r.symbol for r in rules if r.symbol})
+        for sym in symbols:
+            try:
+                res = registry.dispatch("get_price", {"symbol": sym}, api_client)
+            except Exception:  # noqa: BLE001 - 单个符号失败不影响其它规则
+                continue
+            if isinstance(res, dict) and res.get("price") is not None:
+                marks[sym] = res["price"]
+        snap: Dict[str, Any] = {"marks": marks}
+        if user:
+            try:
+                liq = registry.dispatch("get_liquidation_price", {"user": user}, api_client)
+            except Exception:  # noqa: BLE001
+                liq = None
+            if isinstance(liq, dict):
+                dist = liq.get("distance_pct") or liq.get("distancePct")
+                if dist is not None:
+                    snap["liquidation"] = {
+                        "distance_pct": dist,
+                        "symbol": str(liq.get("symbol") or ""),
+                    }
+        return snap
+
+    return fetch
 
 
 def _describe(action: str, params: dict) -> str:
@@ -57,7 +118,8 @@ def _describe(action: str, params: dict) -> str:
 
 
 def make_handler(cfg: Config, provider: LLMProvider,
-                 service: Optional[drafts.DraftService] = None) -> Type[BaseHTTPRequestHandler]:
+                 service: Optional[drafts.DraftService] = None,
+                 hub: Optional[AlertHub] = None) -> Type[BaseHTTPRequestHandler]:
     api_client = ApiClient(cfg.api_base)
     svc = service or build_service(cfg)
 
@@ -93,6 +155,7 @@ def make_handler(cfg: Config, provider: LLMProvider,
                     "provider": provider.name,
                     "db": "configured" if cfg.db_configured() else "unset",
                     "store": type(svc.store).__name__,
+                    "alerts": "on" if hub is not None else "off",
                 })
                 return
 
@@ -113,7 +176,10 @@ def make_handler(cfg: Config, provider: LLMProvider,
             if not wsproto.server_handshake(sock, self.headers):
                 self._json(400, {"error": "expected websocket upgrade"})
                 return
-            LOG.info("ws connected from %s", self.address_string())
+            if hub is not None:
+                hub.register(sock)
+            LOG.info("ws connected from %s (alerts_clients=%d)",
+                     self.address_string(), hub.size() if hub is not None else 0)
             try:
                 while True:
                     opcode, payload = wsproto.read_frame(sock)
@@ -132,6 +198,8 @@ def make_handler(cfg: Config, provider: LLMProvider,
             except (ConnectionError, OSError):
                 pass
             finally:
+                if hub is not None:
+                    hub.unregister(sock)
                 try:
                     sock.close()
                 except OSError:
@@ -225,9 +293,10 @@ def make_handler(cfg: Config, provider: LLMProvider,
 
 
 def make_server(cfg: Config, provider: Optional[LLMProvider] = None,
-                service: Optional[drafts.DraftService] = None) -> ThreadingHTTPServer:
+                service: Optional[drafts.DraftService] = None,
+                hub: Optional[AlertHub] = None) -> ThreadingHTTPServer:
     prov = provider or build_provider(cfg)
-    handler = make_handler(cfg, prov, service)
+    handler = make_handler(cfg, prov, service, hub)
     httpd = ThreadingHTTPServer((cfg.host, cfg.port), handler)
     httpd.daemon_threads = True
     return httpd
@@ -236,14 +305,29 @@ def make_server(cfg: Config, provider: Optional[LLMProvider] = None,
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = load()
-    httpd = make_server(cfg)
+    prov = build_provider(cfg)
+
+    hub: Optional[AlertHub] = None
+    poller: Optional[AlertPoller] = None
+    rules = parse_rules(cfg.alert_rules)
+    if rules:
+        hub = AlertHub()
+        engine = AlertEngine(rules)
+        fetcher = _market_snapshot(ApiClient(cfg.api_base), rules, cfg.alert_user)
+        poller = AlertPoller(engine, hub, fetcher, interval=cfg.alert_interval)
+        poller.start()
+        LOG.info("alerts enabled: %d rules, interval=%.1fs", len(rules), cfg.alert_interval)
+
+    httpd = make_server(cfg, prov, hub=hub)
     LOG.info("felix-perp-ai listening on http://%s:%d (provider=%s)",
-             cfg.host, httpd.server_address[1], build_provider(cfg).name)
+             cfg.host, httpd.server_address[1], prov.name)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         LOG.info("shutting down")
     finally:
+        if poller is not None:
+            poller.stop()
         httpd.server_close()
     return 0
 
