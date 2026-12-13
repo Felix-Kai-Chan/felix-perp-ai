@@ -28,8 +28,12 @@ def dispatch(action: str, params: dict, client: ApiClient) -> dict:
 
 def summarize(action: str, result: dict[str, Any]) -> str:
     if action == "get_price":
-        return "标记价 %s，指数价 %s（来源 %s）" % (
-            result.get("mark_price"), result.get("index_price"), result.get("index_source"))
+        mark = result.get("mark_price")
+        index = result.get("index_price")
+        source = result.get("index_source") or "Binance"
+        mark_s = mark if mark is not None else "暂无"
+        index_s = index if index is not None else "暂无"
+        return "标记价 %s，指数价 %s（来源 %s）" % (mark_s, index_s, source)
     if action == "get_account":
         return "余额 %s / 可用 %s（单位 %s）" % (
             result.get("balance"), result.get("available"), result.get("unit"))
