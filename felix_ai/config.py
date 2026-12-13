@@ -43,6 +43,10 @@ class Config:
     alert_rules: str = ""
     alert_interval: float = 15.0
     alert_user: str = ""
+    linkage_enabled: bool = True
+    linkage_base: str = "BTC"
+    linkage_reduce_ratio: str = "0.3"
+    linkage_dedupe: int = 300
 
     def db_configured(self) -> bool:
         return bool(self.dsn)
@@ -64,4 +68,8 @@ def load() -> Config:
         alert_rules=_env("AI_ALERT_RULES"),
         alert_interval=_env_float("AI_ALERT_INTERVAL", 15.0),
         alert_user=_env("AI_ALERT_USER"),
+        linkage_enabled=_env_bool("AI_LINKAGE", True),
+        linkage_base=_env("AI_LINKAGE_BASE") or "BTC",
+        linkage_reduce_ratio=_env("AI_LINKAGE_RATIO") or "0.3",
+        linkage_dedupe=int(_env("AI_LINKAGE_DEDUPE") or "300"),
     )

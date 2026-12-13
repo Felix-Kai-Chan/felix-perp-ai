@@ -18,12 +18,14 @@ from __future__ import annotations
 import json
 import logging
 import time
+from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Optional, Type
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__, contracts, drafts, wsproto
 from .alerts import AlertEngine, AlertHub, AlertPoller, parse_rules
+from .linkage import LinkageEngine
 from .config import Config, load
 from .providers.base import LLMProvider
 from .providers.mock import MockProvider
@@ -77,6 +79,31 @@ def build_service(cfg: Config) -> drafts.DraftService:
     return drafts.DraftService(store, drafts.DryRunExecutor())  # type: ignore[arg-type]
 
 
+def _to_dec(raw: Any) -> Optional[Decimal]:
+    try:
+        return Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def _liquidation_distance(liq: Dict[str, Any]) -> Optional[str]:
+    """把持仓表转成"最近的强平距离百分比"（越小越危险）。"""
+    mark = _to_dec(liq.get("mark_price"))
+    if mark is None or mark <= 0:
+        return None
+    best: Optional[Decimal] = None
+    for row in liq.get("positions") or []:
+        price = _to_dec(row.get("liquidation_price"))
+        if price is None:
+            continue
+        distance = abs(price - mark) / mark * Decimal(100)
+        if best is None or distance < best:
+            best = distance
+    if best is None:
+        return None
+    return format(best.quantize(Decimal("0.01")), "f")
+
+
 def _market_snapshot(api_client: ApiClient, rules, user: str) -> Callable[[], Dict[str, Any]]:
     def fetch() -> Dict[str, Any]:
         marks: Dict[str, Any] = {}
@@ -94,13 +121,9 @@ def _market_snapshot(api_client: ApiClient, rules, user: str) -> Callable[[], Di
                 liq = registry.dispatch("get_liquidation_price", {"user": user}, api_client)
             except Exception:  # noqa: BLE001
                 liq = None
-            if isinstance(liq, dict):
-                dist = liq.get("distance_pct") or liq.get("distancePct")
-                if dist is not None:
-                    snap["liquidation"] = {
-                        "distance_pct": dist,
-                        "symbol": str(liq.get("symbol") or ""),
-                    }
+            dist = _liquidation_distance(liq) if isinstance(liq, dict) else None
+            if dist is not None:
+                snap["liquidation"] = {"distance_pct": dist, "symbol": ""}
         return snap
 
     return fetch
@@ -313,8 +336,25 @@ def main() -> int:
     if rules:
         hub = AlertHub()
         engine = AlertEngine(rules)
-        fetcher = _market_snapshot(ApiClient(cfg.api_base), rules, cfg.alert_user)
-        poller = AlertPoller(engine, hub, fetcher, interval=cfg.alert_interval)
+        api_client = ApiClient(cfg.api_base)
+        fetcher = _market_snapshot(api_client, rules, cfg.alert_user)
+        on_alert = None
+        if cfg.linkage_enabled and cfg.alert_user:
+            try:
+                ratio = Decimal(cfg.linkage_reduce_ratio)
+            except InvalidOperation:
+                ratio = Decimal("0.3")
+            service = build_service(cfg)
+            linkage = LinkageEngine(
+                service, hub, cfg.alert_user,
+                api_client=api_client,
+                base=cfg.linkage_base,
+                reduce_ratio=ratio,
+                dedupe_seconds=cfg.linkage_dedupe,
+            )
+            on_alert = linkage.on_alert
+            LOG.info("linkage enabled: reduce_ratio=%s dedupe=%ds", ratio, cfg.linkage_dedupe)
+        poller = AlertPoller(engine, hub, fetcher, interval=cfg.alert_interval, on_alert=on_alert)
         poller.start()
         LOG.info("alerts enabled: %d rules, interval=%.1fs", len(rules), cfg.alert_interval)
 

@@ -187,11 +187,13 @@ class AlertPoller:
 
     def __init__(self, engine: AlertEngine, hub: AlertHub,
                  fetcher: Callable[[], Dict[str, Any]],
-                 interval: float = 15.0) -> None:
+                 interval: float = 15.0,
+                 on_alert: Optional[Callable[[Alert], None]] = None) -> None:
         self.engine = engine
         self.hub = hub
         self.fetcher = fetcher
         self.interval = interval
+        self.on_alert = on_alert
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -203,6 +205,11 @@ class AlertPoller:
         alerts = self.engine.evaluate(snapshot)
         for a in alerts:
             self.hub.broadcast({"type": "alert", "alert": a.as_dict(), "ts": a.ts})
+            if self.on_alert is not None:
+                try:
+                    self.on_alert(a)
+                except Exception:  # noqa: BLE001 - 联动失败不能影响播报主流程
+                    pass
         return alerts
 
     def start(self) -> None:
