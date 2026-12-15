@@ -34,15 +34,20 @@ class MockIntentTest(unittest.TestCase):
         self.assertEqual(out["params"]["user"], LONG)
 
     def test_liquidation_requires_address(self) -> None:
-        self.assertIsNone(self.p.parse_intent("查强平"))
+        out = self.p.parse_intent("查强平")
+        self.assertEqual(out["action"], "get_liquidation_price")
+        self.assertEqual(out["params"], {})
         out = self.p.parse_intent("查强平 %s" % LONG)
         self.assertEqual(out["action"], "get_liquidation_price")
         self.assertEqual(out["params"]["user"], LONG)
 
     def test_account_requires_address(self) -> None:
-        self.assertIsNone(self.p.parse_intent("查余额"))
+        out = self.p.parse_intent("查余额")
+        self.assertEqual(out["action"], "get_account")
+        self.assertEqual(out["params"], {})
         out = self.p.parse_intent("查余额 %s" % LONG)
         self.assertEqual(out["action"], "get_account")
+        self.assertEqual(out["params"]["user"], LONG)
 
     def test_place_order(self) -> None:
         out = self.p.parse_intent("下单 buy ETH 0.5 3200 %s" % LONG)

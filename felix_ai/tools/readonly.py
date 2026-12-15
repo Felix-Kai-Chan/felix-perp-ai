@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import time
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 from .api_client import ApiClient, ApiError
@@ -169,6 +170,84 @@ def _get_funding_rate(base: Optional[str]) -> dict:
     }
 
 
+def _health_check(client: ApiClient, user: str) -> dict:
+    """账户体检：余额 + 全部持仓的浮动盈亏与强平距离（一次聚合 3 个读工具的数据源）。
+
+    两路数据分别容错：账户或行情任一路失败时，仍返回另一路信息并标记缺失项，
+    避免一条链路抖动就让整个体检以 5xx 失败。side 兼容 LONG/SHORT 大写口径；
+    unrealized_pnl 优先用行情返回的权威值（1e18 整数字符串）。
+    """
+    user = validate_user(user)
+    acct: dict = {}
+    acct_err: Optional[str] = None
+    try:
+        acct = _get_account(client, user)
+    except ToolError as e:
+        acct_err = str(e)
+    pos: Optional[dict] = None
+    pos_err: Optional[str] = None
+    try:
+        pos = _get_positions(client, user)
+    except ToolError as e:
+        pos_err = str(e)
+    if acct_err and pos_err:
+        raise ToolError(acct_err)
+
+    mark = (pos or {}).get("mark_price")
+    try:
+        mark_f = float(mark) if mark is not None else None
+    except (TypeError, ValueError):
+        mark_f = None
+    rows = []
+    total_upnl = 0.0
+    for it in (pos or {}).get("positions") or []:
+        side = str(it.get("side") or "").lower()
+        try:
+            qty = float(it.get("qty") or 0)
+            avg = float(it.get("avg_price") or 0)
+            liq_raw = it.get("liquidation_price")
+            liq = float(liq_raw) if liq_raw is not None else None
+        except (TypeError, ValueError):
+            continue
+        upnl = None
+        # 行情接口直接给出 unrealized_pnl（账本口径 1e18，整数字符串），优先采用。
+        try:
+            raw_upnl = it.get("unrealized_pnl")
+            if raw_upnl is not None and str(raw_upnl) != "":
+                upnl = float(Decimal(str(raw_upnl)) / Decimal(10**18))
+        except (InvalidOperation, ValueError, TypeError):
+            upnl = None
+        if upnl is None and mark_f is not None and avg > 0 and side in ("long", "short"):
+            upnl = (mark_f - avg) * qty if side == "long" else (avg - mark_f) * qty
+        if upnl is not None:
+            total_upnl += upnl
+        dist = None
+        if mark_f and liq is not None and mark_f > 0:
+            dist = abs(mark_f - liq) / mark_f * 100.0
+        rows.append({
+            "side": side,
+            "qty": qty,
+            "avg_price": avg,
+            "liquidation_price": liq,
+            "unrealized_pnl": round(upnl, 2) if upnl is not None else None,
+            "distance_to_liq_pct": round(dist, 2) if dist is not None else None,
+            "can_liquidate": it.get("can_liquidate"),
+        })
+    return {
+        "user": user,
+        "unit": acct.get("unit"),
+        "balance": acct.get("balance"),
+        "available": acct.get("available"),
+        "realized_pnl": acct.get("realized_pnl"),
+        "mark_price": mark,
+        "position_count": len(rows),
+        "positions": rows,
+        "total_unrealized_pnl": round(total_upnl, 2),
+        "account_available_now": acct is not None and not acct_err,
+        "positions_available_now": pos is not None,
+    }
+
+
 # ---- 对外统一入口 ----
 
 def get_price(client: ApiClient, symbol: Optional[str] = None) -> dict:
@@ -201,3 +280,10 @@ def get_liquidation_price(client: ApiClient, user: str) -> dict:
 
 def get_funding_rate(base: Optional[str] = None) -> dict:
     return _get_funding_rate(base)
+
+
+def health_check(client: ApiClient, user: str) -> dict:
+    try:
+        return _health_check(client, user)
+    except ApiError as e:
+        raise ToolError(str(e)) from e

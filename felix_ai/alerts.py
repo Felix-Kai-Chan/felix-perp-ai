@@ -21,7 +21,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 KINDS = {"price_above", "price_below", "liquidation_buffer"}
 
@@ -143,42 +143,57 @@ class AlertEngine:
 
 
 class AlertHub:
-    """线程安全的 WS 客户端集合；广播失败自动剔除。"""
+    """线程安全的 WS 客户端集合；广播失败自动剔除。
+
+    每个连接绑定一个 `SendLock`，与对话回复线程共用，
+    避免两条线程同时 `sendall` 导致帧交错。
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._clients: Set[Any] = set()
+        self._senders: Dict[Any, Any] = {}
 
-    def register(self, sock: Any) -> None:
+    def register(self, sock: Any, sender: Any = None) -> Any:
+        from . import wsproto
+
         with self._lock:
-            self._clients.add(sock)
+            known = self._senders.get(sock)
+            if known is not None:
+                return known
+            sender = sender or wsproto.SendLock()
+            self._senders[sock] = sender
+            return sender
+
+    def sender(self, sock: Any) -> Any:
+        return self._senders.get(sock)
 
     def unregister(self, sock: Any) -> None:
         with self._lock:
-            self._clients.discard(sock)
+            sender = self._senders.pop(sock, None)
+        if sender is not None:
+            sender.close()
 
     def size(self) -> int:
         with self._lock:
-            return len(self._clients)
+            return len(self._senders)
 
     def broadcast(self, message: Dict[str, Any]) -> int:
-        from . import wsproto
-
         raw = json.dumps(message, ensure_ascii=False)
         dead: List[Any] = []
         sent = 0
         with self._lock:
-            clients = list(self._clients)
-        for sock in clients:
+            items = list(self._senders.items())
+        for sock, sender in items:
+            if getattr(sender, "closed", False):
+                dead.append(sock)
+                continue
             try:
-                wsproto.send_text(sock, raw)
+                sender.text(sock, raw)
                 sent += 1
             except (OSError, ConnectionError):
                 dead.append(sock)
-        if dead:
-            with self._lock:
-                for sock in dead:
-                    self._clients.discard(sock)
+        for sock in dead:
+            self.unregister(sock)
         return sent
 
 

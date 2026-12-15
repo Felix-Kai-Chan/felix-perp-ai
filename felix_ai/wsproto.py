@@ -10,6 +10,7 @@ import base64
 import hashlib
 import os
 import socket
+import threading
 from typing import Optional, Tuple
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -145,6 +146,34 @@ def _build_frame(opcode: int, payload: bytes, mask: Optional[bytes]) -> bytes:
 
 def send_text(sock: socket.socket, text: str) -> None:
     sock.sendall(_build_frame(OP_TEXT, text.encode("utf-8"), None))
+
+
+class SendLock:
+    """把一个 socket 的所有写操作串行化。
+
+    告警广播在后台线程、对话回复在连接线程，两者并发 `sendall` 会让帧交错，
+    客户端表现就是"偶发无法解析"。所有写路径都必须经过同一把锁。
+    """
+
+    __slots__ = ("lock", "closed")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.closed = False
+
+    def call(self, fn) -> None:
+        """在锁内执行一次写操作（ping/pong/close 等非常规帧）。"""
+        with self.lock:
+            if self.closed:
+                return
+            fn()
+
+    def text(self, sock: socket.socket, text: str) -> None:
+        self.call(lambda: send_text(sock, text))
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
 
 
 def send_client_text(sock: socket.socket, text: str) -> None:

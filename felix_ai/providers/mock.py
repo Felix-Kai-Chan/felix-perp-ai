@@ -11,7 +11,8 @@
 from __future__ import annotations
 
 import re
-from typing import Optional
+from decimal import Decimal, InvalidOperation
+from typing import Any, Dict, List, Optional
 
 _ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 _BASE_RE = re.compile(r"^[A-Za-z]{2,6}$")
@@ -20,8 +21,24 @@ _NUM_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 _PRICE_RE = re.compile(r"查价|价格|报价|现价|实时价|行情|币价|多少钱|多少|涨|跌|标记价|price|mark", re.I)
 _FUNDING_RE = re.compile(r"费率|资金费|funding", re.I)
 _LIQ_RE = re.compile(r"强平|liquidation|爆仓", re.I)
-_ACCOUNT_RE = re.compile(r"账户|余额|balance|account", re.I)
+_ACCOUNT_RE = re.compile(r"账户|余额|balance|account|资金", re.I)
 _POS_RE = re.compile(r"持仓|仓位|position", re.I)
+# 指代/跟进语：复用上一轮意图（如"再买一半""再来一次""同样的"）
+_FOLLOWUP_RE = re.compile(r"再(来|买|卖|下|次)|同样|一样|重复|again|same", re.I)
+_HALF_RE = re.compile(r"一半|半数|half", re.I)
+_NUM_IN_TEXT = re.compile(r"\d+(?:\.\d+)?")
+_HEALTH_RE = re.compile(
+    r"体检|总览|汇总|整体情况|账户状况|账户情况|仓位情况|持仓情况|"
+    r"我的仓位|我的持仓|全部仓位|所有仓位|隔强平|距强平|盈亏和强平|盈亏.*强平|强平.*盈亏",
+    re.I)
+_BOT_RE = re.compile(r"\b[W-Z]\b|[W-Z]\s*号")
+_BOT_FIELDS_RE = re.compile(
+    r"(买入触发价|卖出触发价|买入方向|卖出方向|买入订单类型|卖出订单类型|"
+    r"买入限价|卖出限价|买入数量|卖出数量|最小订单数量|最大订单数量|"
+    r"最小订单价格|最大订单价格|开关|启用|禁用|开启|关闭|启动)", re.I)
+_DIRECTION_MAP = {"高于等于": "ABOVE_OR_EQUAL", "低于等于": "BELOW_OR_EQUAL",
+                  "above_or_equal": "ABOVE_OR_EQUAL", "below_or_equal": "BELOW_OR_EQUAL"}
+_ORDER_TYPE_MAP = {"限价": "LIMIT", "市价": "MARKET", "limit": "LIMIT", "market": "MARKET"}
 
 _SYMBOLS = ("BTC", "ETH", "SOL", "BNB", "DOGE")
 
@@ -50,8 +67,6 @@ class MockProvider:
         if toks is None:
             return None
         addr = self._addr(body)
-        if not addr:
-            return None
         side = None
         base = None
         nums = []
@@ -68,40 +83,154 @@ class MockProvider:
                 continue
         if side is None or base is None or len(nums) < 2:
             return None
-        return {
-            "action": "place_order",
-            "params": {
-                "user": addr,
-                "base": base,
-                "side": side,
-                "qty": nums[0],
-                "price": nums[1],
-            },
-        }
+        params = {"base": base, "side": side, "qty": nums[0], "price": nums[1]}
+        if addr:
+            params["user"] = addr
+        return {"action": "place_order", "params": params}
 
     def _parse_cancel(self, body: str) -> Optional[dict]:
         toks = self._tokens_after(body, ["撤单", "cancel"])
         if toks is None:
             return None
         addr = self._addr(body)
-        if not addr:
-            return None
         order_id = None
         for tok in toks:
-            if tok == addr or tok.lower() == "order":
+            if addr and tok == addr:
+                continue
+            if tok.lower() in ("order", "订单"):
                 continue
             if re.match(r"^[A-Za-z0-9:_-]{3,}$", tok):
                 order_id = tok
                 break
         if not order_id:
             return None
+        # 地址可选：登录用户由服务端用会话地址补全，未登录时会得到友好的登录提示。
+        params = {"order_id": order_id}
+        if addr:
+            params["user"] = addr
         return {
             "action": "cancel_order",
-            "params": {"user": addr, "order_id": order_id},
+            "params": params,
         }
 
-    def parse_intent(self, text: str) -> Optional[dict]:
+    @staticmethod
+    def _half_qty(qty: Optional[str]) -> str:
+        """把数量缩减为一半（如 0.5 → 0.25）。"""
+        if not qty:
+            return qty
+        try:
+            d = Decimal(str(qty)) / 2
+            s = format(d.normalize(), "f")
+        except (InvalidOperation, ValueError, TypeError):
+            return qty
+        return s
+
+    def _resolve_followup(self, body: str, history: List[dict]) -> Optional[dict]:
+        """按上一轮意图复用："再买一半""再卖""同样再来一次"。"""
+        last_intent = None
+        for it in reversed(history or []):
+            got = it.get("intent")
+            if isinstance(got, dict) and got.get("action"):
+                last_intent = got
+                break
+        if not last_intent:
+            return None
+        action = last_intent["action"]
+        params = dict(last_intent.get("params") or {})
+        if action == "place_order":
+            # 方向优先以本次文本为准，否则复用上一轮
+            if "卖" in body:
+                params["side"] = "sell"
+            elif "买" in body:
+                params["side"] = "buy"
+            if _HALF_RE.search(body):
+                params["qty"] = self._half_qty(params.get("qty"))
+            return {"action": "place_order", "params": params}
+        if action in ("get_price", "get_account", "get_positions", "get_liquidation_price"):
+            return dict(last_intent)
+        return None
+
+    def _parse_bot_config(self, body: str) -> Optional[dict]:
+        """解析 Bot 配置意图："把 W 号 bot 的买入触发价设成 45000" / "开启 X bot"。"""
+        low = body.lower()
+        if "bot" not in low:
+            return None
+        upper = body.upper()
+        bot_id = None
+        for ch in ("W", "X", "Y", "Z"):
+            if ch in upper:
+                bot_id = ch
+                break
+        if bot_id not in ("W", "X", "Y", "Z"):
+            return None
+        params: Dict[str, Any] = {"bot_id": bot_id}
+
+        # 总开关
+        if re.search(r"关闭|禁用|停用|关掉", body):
+            params["enabled"] = "false"
+        elif re.search(r"开启|启动|启用|打开", body):
+            params["enabled"] = "true"
+
+        side_prefix = ""
+        if re.search(r"买入|buy", body, re.I):
+            side_prefix = "buy_"
+        elif re.search(r"卖出|sell", body, re.I):
+            side_prefix = "sell_"
+
+        # 触发价
+        if re.search(r"触发价", body) and side_prefix:
+            num = _NUM_IN_TEXT.search(body)
+            if num:
+                params[side_prefix + "trigger_price"] = num.group(0)
+                params[side_prefix + "trigger_enabled"] = "true"
+
+        # 方向
+        if re.search(r"方向", body) and side_prefix:
+            for zh, val in _DIRECTION_MAP.items():
+                if zh.lower() in low:
+                    params[side_prefix + "trigger_direction"] = val
+                    break
+
+        # 订单类型
+        if re.search(r"订单类型|类型", body) and side_prefix:
+            for zh, val in _ORDER_TYPE_MAP.items():
+                if zh in low:
+                    params[side_prefix + "trigger_order_type"] = val
+                    break
+
+        # 限价
+        if re.search(r"限价", body) and side_prefix:
+            num = _NUM_IN_TEXT.search(body)
+            if num:
+                params[side_prefix + "limit_price"] = num.group(0)
+
+        # 下单数量
+        if re.search(r"数量", body) and side_prefix:
+            num = _NUM_IN_TEXT.search(body)
+            if num:
+                params[side_prefix + "order_qty"] = num.group(0)
+
+        # 阈值区间
+        for zh, key in (("最小订单数量", "min_order_qty"), ("最大订单数量", "max_order_qty"),
+                        ("最小订单价格", "min_order_price"), ("最大订单价格", "max_order_price")):
+            if zh in body:
+                num = _NUM_IN_TEXT.search(body)
+                if num:
+                    params[key] = num.group(0)
+
+        # 只有 bot_id 或只有开关之外的字段才认为意图成立
+        if len(params) <= 1:
+            return None
+        return {"action": "update_bot_config", "params": params}
+
+    def parse_intent(self, text: str,
+                     history: Optional[List[dict]] = None) -> Optional[dict]:
         body = text or ""
+
+        # Bot 配置意图优先于其他（避免"开启 X bot"被当成查询）
+        bot_intent = self._parse_bot_config(body)
+        if bot_intent:
+            return bot_intent
 
         # 写意图优先（必须生成草稿，不直接执行）
         if "下单" in body or re.search(r"\bplace\b", body, re.I):
@@ -112,14 +241,12 @@ class MockProvider:
         addr = self._addr(body)
         if _FUNDING_RE.search(body):
             return {"action": "get_funding_rate", "params": {}}
+        if _HEALTH_RE.search(body):
+            return {"action": "health_check", "params": {"user": addr} if addr else {}}
         if _LIQ_RE.search(body):
-            if not addr:
-                return None
-            return {"action": "get_liquidation_price", "params": {"user": addr}}
+            return {"action": "get_liquidation_price", "params": {"user": addr} if addr else {}}
         if _ACCOUNT_RE.search(body):
-            if not addr:
-                return None
-            return {"action": "get_account", "params": {"user": addr}}
+            return {"action": "get_account", "params": {"user": addr} if addr else {}}
         if _POS_RE.search(body):
             params = {"user": addr} if addr else {}
             return {"action": "get_positions", "params": params}
@@ -131,6 +258,12 @@ class MockProvider:
                     params["symbol"] = sym
                     break
             return {"action": "get_price", "params": params}
+
+        # 跟进语：复用上一轮意图
+        resolved = self._resolve_followup(body, history)
+        if resolved:
+            return resolved
+
         return None
 
     def reply(self, text: str) -> str:

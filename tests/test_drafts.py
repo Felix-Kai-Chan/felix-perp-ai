@@ -9,7 +9,7 @@ PARAMS = {"user": LONG, "base": "ETH", "side": "buy", "qty": "0.5", "price": "32
 
 
 class FailingExecutor:
-    def execute(self, action, params):
+    def execute(self, action, params, **kwargs):
         raise RuntimeError("boom")
 
 

@@ -30,6 +30,10 @@ READ_TOOLS = {
         "description": "读取资金费率（当前数据源未接入时返回 available=false）",
         "params": {"base": {"type": "string", "required": False}},
     },
+    "health_check": {
+        "description": "账户体检：一次汇总余额/可用、全部持仓的浮动盈亏、强平价与距强平百分比",
+        "params": {"user": {"type": "string", "required": True}},
+    },
 }
 
 # 写动作仅登记契约，执行在批次3接入（必须经草稿确认闸门）。
@@ -50,6 +54,33 @@ WRITE_TOOLS = {
         "params": {
             "user": {"type": "string", "required": True},
             "order_id": {"type": "string", "required": True},
+        },
+    },
+    "update_bot_config": {
+        "description": "提交 Bot 运行配置草稿（开关/触发价/阈值，未经确认不得生效）",
+        "params": {
+            "bot_id": {"type": "string", "required": True, "enum": ["W", "X", "Y", "Z"]},
+            "enabled": {"type": "string", "required": False, "enum": ["true", "false"]},
+            "buy_trigger_enabled": {"type": "string", "required": False, "enum": ["true", "false"]},
+            "buy_trigger_price": {"type": "string", "required": False},
+            "buy_trigger_direction": {"type": "string", "required": False,
+                                      "enum": ["BELOW_OR_EQUAL", "ABOVE_OR_EQUAL"]},
+            "buy_trigger_order_type": {"type": "string", "required": False,
+                                       "enum": ["MARKET", "LIMIT"]},
+            "buy_limit_price": {"type": "string", "required": False},
+            "buy_order_qty": {"type": "string", "required": False},
+            "sell_trigger_enabled": {"type": "string", "required": False, "enum": ["true", "false"]},
+            "sell_trigger_price": {"type": "string", "required": False},
+            "sell_trigger_direction": {"type": "string", "required": False,
+                                       "enum": ["BELOW_OR_EQUAL", "ABOVE_OR_EQUAL"]},
+            "sell_trigger_order_type": {"type": "string", "required": False,
+                                        "enum": ["MARKET", "LIMIT"]},
+            "sell_limit_price": {"type": "string", "required": False},
+            "sell_order_qty": {"type": "string", "required": False},
+            "min_order_qty": {"type": "string", "required": False},
+            "max_order_qty": {"type": "string", "required": False},
+            "min_order_price": {"type": "string", "required": False},
+            "max_order_price": {"type": "string", "required": False},
         },
     },
 }

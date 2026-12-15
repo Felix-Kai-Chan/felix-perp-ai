@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 import uuid
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Protocol
 
 from . import state
 from .db import exec_sql
+from .tools.api_client import ApiClient, ApiError
 
 
 class DraftError(RuntimeError):
@@ -30,7 +33,9 @@ class ConfirmRejected(DraftError):
 
 
 class Executor(Protocol):
-    def execute(self, action: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    def execute(self, action: str, params: Dict[str, Any],
+                *, idem_key: Optional[str] = None,
+                signed_order: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         ...
 
 
@@ -42,7 +47,9 @@ class DryRunExecutor:
 
     mode = "dry_run"
 
-    def execute(self, action: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    def execute(self, action: str, params: Dict[str, Any],
+                *, idem_key: Optional[str] = None,
+                signed_order: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return {
             "executed": False,
             "mode": self.mode,
@@ -50,6 +57,136 @@ class DryRunExecutor:
             "params": params,
             "note": "signed order submitter not wired; dry-run only",
         }
+
+
+class ExecutorError(RuntimeError):
+    """执行器失败（上游拒绝/不支持）：由 DraftService 转成 failed 草稿。"""
+
+
+class GoApiExecutor:
+    """Sepolia 真实下单执行器：把草稿转成对现有 Go API 的请求。
+
+    AI 永不持私钥：EIP-712 订单签名必须由前端钱包（MetaMask）在 confirm 时提供，
+    这里只负责把已签字段透传到 `/api/orders`；未签名的订单会被 Go 以 400 拒绝，
+    状态机记为 failed 并把错误回给用户。
+    """
+
+    mode = "live"
+
+    def __init__(self, client: ApiClient) -> None:
+        self.client = client
+
+    def execute(self, action: str, params: Dict[str, Any],
+                *, idem_key: Optional[str] = None,
+                signed_order: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if action == "place_order":
+            return self._place_order(params, idem_key, signed_order)
+        if action == "cancel_order":
+            raise ExecutorError("撤单需要完整签名链，当前仅支持在订单面板操作")
+        if action == "update_bot_config":
+            return self._update_bot_config(params, idem_key)
+        raise ExecutorError("live 模式不支持动作：%s" % action)
+
+    @staticmethod
+    def _to_1e8(value: Any) -> str:
+        """人类可读小数（0.5 / 3200）→ Go 端要求的 1e8 精度整数字符串。"""
+        text = str(value if value is not None else "").strip()
+        if not text:
+            return "0"
+        try:
+            scaled = Decimal(text) * Decimal(100000000)
+        except (InvalidOperation, ValueError):
+            return "0"
+        return str(int(scaled))
+
+    @staticmethod
+    def _to_1e18(value: Any) -> str:
+        """人类可读小数（45000 / 0.5）→ Go bot 配置要求的 1e18 精度整数字符串。"""
+        text = str(value if value is not None else "").strip()
+        if not text:
+            return ""
+        try:
+            scaled = Decimal(text) * Decimal(1000000000000000000)
+        except (InvalidOperation, ValueError):
+            return ""
+        return str(int(scaled))
+
+    # bot 配置里需要转 1e18 的字段（价格/数量）
+    _BOT_MONEY_FIELDS = (
+        "buy_trigger_price", "buy_limit_price", "buy_order_qty",
+        "sell_trigger_price", "sell_limit_price", "sell_order_qty",
+        "min_order_qty", "max_order_qty", "min_order_price", "max_order_price",
+    )
+    _BOT_BOOL_FIELDS = ("enabled", "buy_trigger_enabled", "sell_trigger_enabled")
+
+    def _update_bot_config(self, params: Dict[str, Any],
+                           idem_key: Optional[str]) -> Dict[str, Any]:
+        """把草稿里的 patch 合并进现有 Bot 配置后 PUT /api/bots/{id}。
+
+        Go 端 Upsert 会整体覆盖，所以必须先 GET 现有配置再合并，
+        否则未提及的字段会被清空。
+        """
+        bot_id = str(params.get("bot_id") or "").strip().upper()
+        if bot_id not in ("W", "X", "Y", "Z"):
+            raise ExecutorError("bot_id 必须是 W/X/Y/Z")
+        try:
+            current = self.client.get_json("/api/bots/" + bot_id) or {}
+        except ApiError as e:
+            raise ExecutorError(str(e)) from e
+        merged: Dict[str, Any] = dict(current)
+        merged["bot_id"] = bot_id
+        for key, value in params.items():
+            if key == "bot_id":
+                continue
+            if key in self._BOT_BOOL_FIELDS:
+                merged[key] = str(value).strip().lower() in ("true", "1", "yes", "on")
+            elif key in self._BOT_MONEY_FIELDS:
+                merged[key] = self._to_1e18(value)
+            else:
+                merged[key] = str(value)
+        try:
+            res = self.client.put_json("/api/bots/" + bot_id, merged)
+        except ApiError as e:
+            raise ExecutorError(str(e)) from e
+        return {"executed": True, "mode": self.mode, "action": "update_bot_config",
+                "params": params, "result": res}
+
+    def _place_order(self, params: Dict[str, Any], idem_key: Optional[str],
+                     signed_order: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        # 价格/数量按 Go 端 Validate 要求转 1e8 精度整数；signature/nonce/expiry
+        # 由前端钱包签名后填入（signed_order），Python 侧不碰私钥。
+        # signed_order 若已给 1e8 整数则原样透传，避免二次换算。
+        signed = dict(signed_order or {})
+        price = signed.get("price") if str(signed.get("price") or "").strip() else self._to_1e8(params.get("price"))
+        qty = signed.get("qty") if str(signed.get("qty") or "").strip() else self._to_1e8(params.get("qty"))
+        nonce = str(signed.get("nonce") or params.get("nonce") or uuid.uuid4().hex)
+        expiry = int(signed.get("expiry") or params.get("expiry") or (time.time() + 3600))
+        order = {
+            "client_order_id": str(signed.get("client_order_id") or idem_key or uuid.uuid4().hex),
+            "symbol": str(signed.get("symbol") or "BTC-PERP"),
+            "maker": str(signed.get("maker") or params.get("user", "")),
+            "taker": str(signed.get("taker") or ""),
+            "base_token": str(signed.get("base_token") or ""),
+            "quote_token": str(signed.get("quote_token") or ""),
+            "is_long": bool(signed.get("is_long")) if signed.get("is_long") is not None
+            else str(params.get("side", "")).lower() == "buy",
+            "price": str(price),
+            "qty": str(qty),
+            "nonce": nonce,
+            "expiry": expiry,
+            "fee_rate": str(signed.get("fee_rate") or params.get("fee_rate") or "0"),
+            "tif": str(signed.get("tif") or params.get("tif") or "GTC"),
+            "signature": str(signed.get("signature") or ""),
+        }
+        headers: Dict[str, str] = {}
+        if order["client_order_id"]:
+            headers["Idempotency-Key"] = order["client_order_id"]
+        try:
+            res = self.client.post_json("/api/orders", order, extra_headers=headers)
+        except ApiError as e:
+            raise ExecutorError(str(e)) from e
+        return {"executed": True, "mode": self.mode, "action": "place_order",
+                "params": params, "order": order, "result": res}
 
 
 class DraftStore(Protocol):
@@ -222,17 +359,31 @@ class DraftService:
 
     # ---- 确认 / 取消 ----
 
-    def confirm(self, draft_id: int) -> Dict[str, Any]:
+    def confirm(self, draft_id: int,
+                signed_order: Optional[Dict[str, Any]] = None,
+                address: Optional[str] = None) -> Dict[str, Any]:
         draft = self._require(draft_id)
         if draft["status"] != state.PENDING:
             raise ConfirmRejected("draft %s is %s, expected pending_confirm" % (draft_id, draft["status"]))
         user = draft.get("user_addr") or ""
+        # 前端钱包在 confirm 时补充的签名订单（EIP-712），仅用于本次提交。
+        # 只有下单类动作（place_order）强制要求签名并做"签名订单 == 用户看到的草稿"
+        # 的一致性校验；Bot 配置等写动作只需用户确认闸门，不要求签名。
+        signed_order = signed_order or {}
+        if draft.get("action") == "place_order" and signed_order:
+            try:
+                from .executor import OrderMismatch, verify_signed_order
+                verify_signed_order(draft, signed_order, address)
+            except OrderMismatch as exc:
+                raise ConfirmRejected(str(exc)) from exc
         self._transition(draft_id, state.PENDING, state.CONFIRMED, None)
         self.store.audit(draft_id, user, "confirmed", {})
 
         self._transition(draft_id, state.CONFIRMED, state.SUBMITTED, None)
         try:
-            result = self.executor.execute(draft["action"], draft["params"])
+            result = self.executor.execute(draft["action"], draft["params"],
+                                           idem_key=draft.get("idem_key"),
+                                           signed_order=signed_order)
         except Exception as exc:  # noqa: BLE001 - 执行器任何异常都转为失败态
             err = {"error": str(exc)}
             self._transition(draft_id, state.SUBMITTED, state.FAILED, err)
@@ -255,6 +406,10 @@ class DraftService:
         return self.store.get(draft_id)  # type: ignore[return-value]
 
     # ---- 内部 ----
+
+    def get(self, draft_id: int) -> Dict[str, Any]:
+        """读取草稿（不存在时抛 DraftNotFound）；供调用方做归属校验。"""
+        return self._require(draft_id)
 
     def _require(self, draft_id: int) -> Dict[str, Any]:
         draft = self.store.get(draft_id)
