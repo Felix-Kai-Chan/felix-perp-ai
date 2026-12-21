@@ -233,6 +233,32 @@ class MockProvider:
             return None
         return {"action": "update_bot_config", "params": params}
 
+    def _parse_bot_process(self, body: str) -> Optional[dict]:
+        """解析 Bot 进程启停："启动 W bot" / "停止 W bot"。
+
+        与 `_parse_bot_config` 区分：开启/关闭/启用/禁用 是**改配置开关**，
+        启动/停止 是**真正拉起/结束 Bot 进程**。
+        """
+        low = body.lower()
+        if "bot" not in low:
+            return None
+        # 带阈值/触发价等配置词时，交给 _parse_bot_config 处理
+        if re.search(r"触发价|数量|阈值|限价|订单类型|方向|开关", body):
+            return None
+        upper = body.upper()
+        bot_id = None
+        for ch in ("W", "X", "Y", "Z"):
+            if ch in upper:
+                bot_id = ch
+                break
+        if bot_id not in ("W", "X", "Y", "Z"):
+            return None
+        if re.search(r"停止|停掉|关停|\bstop\b", body, re.I):
+            return {"action": "stop_bot", "params": {"bot_id": bot_id}}
+        if re.search(r"启动|运行|拉起|\bstart\b", body, re.I):
+            return {"action": "start_bot", "params": {"bot_id": bot_id}}
+        return None
+
     def _parse_place_natural(self, body: str) -> Optional[dict]:
         """宽松的下单意图解析：支持"帮我在46000买入1BTC"、"在46000买入1 BTC"等中文语序。
 
@@ -279,6 +305,10 @@ class MockProvider:
                      history: Optional[List[dict]] = None) -> Optional[dict]:
         body = text or ""
 
+        # Bot 进程启停优先（"启动/停止 W bot"）；"开启/关闭 X bot" 仍走配置开关
+        bot_proc = self._parse_bot_process(body)
+        if bot_proc:
+            return bot_proc
         # Bot 配置意图优先于其他（避免"开启 X bot"被当成查询）
         bot_intent = self._parse_bot_config(body)
         if bot_intent:

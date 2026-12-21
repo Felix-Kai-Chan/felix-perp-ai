@@ -59,6 +59,7 @@ def _make_handler():
         orders: list = []
         bots: dict = {}
         bot_updates: list = []
+        bot_calls: list = []
 
         def log_message(self, fmt, *args):  # noqa: A003
             return
@@ -105,6 +106,13 @@ def _make_handler():
 
         def do_POST(self):  # noqa: N802
             path = self.path.split("?", 1)[0]
+            parts = path.split("/")
+            if len(parts) == 5 and parts[1] == "api" and parts[2] == "bots":
+                bot_id = parts[3].upper()
+                kind = parts[4]
+                if kind in ("start", "stop"):
+                    Handler.bot_calls.append((kind, bot_id))
+                    return self._json({"bot_id": bot_id, "running": kind == "start", "mode": "run"})
             if path != "/api/orders":
                 return self._json({"error": "not found", "path": path}, 404)
             length = int(self.headers.get("Content-Length") or 0)
@@ -145,6 +153,10 @@ class StubApi:
     @property
     def bot_updates(self) -> list:
         return self.handler.bot_updates
+
+    @property
+    def bot_calls(self) -> list:
+        return self.handler.bot_calls
 
     def set_bot(self, bot_id: str, **fields) -> None:
         base = {"bot_id": bot_id, "enabled": False,

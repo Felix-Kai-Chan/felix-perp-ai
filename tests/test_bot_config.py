@@ -43,12 +43,27 @@ class BotIntentTest(unittest.TestCase):
     def test_not_bot_text(self) -> None:
         self.assertIsNone(self.p().parse_intent("查一下 BTC 价格")["action"] == "update_bot_config" or None)
 
+    def test_bot_process_intents(self) -> None:
+        p = self.p()
+        self.assertEqual(p.parse_intent("启动 W bot"),
+                         {"action": "start_bot", "params": {"bot_id": "W"}})
+        self.assertEqual(p.parse_intent("停止 X bot"),
+                         {"action": "stop_bot", "params": {"bot_id": "X"}})
+        # "开启/关闭" 仍是改配置开关，不是拉起/结束进程
+        on = p.parse_intent("开启 Y bot")
+        self.assertEqual(on["action"], "update_bot_config")
+        self.assertEqual(on["params"]["enabled"], "true")
+        off = p.parse_intent("关闭 Z bot")
+        self.assertEqual(off["action"], "update_bot_config")
+        self.assertEqual(off["params"]["enabled"], "false")
+
 
 class BotExecutorTest(unittest.TestCase):
     def setUp(self) -> None:
         self.stub = StubApi().start()
         self.stub.handler.bots.clear()
         self.stub.handler.bot_updates.clear()
+        self.stub.handler.bot_calls.clear()
         self.stub.set_bot("W", enabled=False, buy_order_qty="100000000000000000")
 
     def tearDown(self) -> None:
@@ -83,6 +98,17 @@ class BotExecutorTest(unittest.TestCase):
         ex = GoApiExecutor(self._client())
         with self.assertRaises(ExecutorError):
             ex.execute("update_bot_config", {"bot_id": "Q", "enabled": "true"})
+
+    def test_start_bot_calls_process_endpoint(self) -> None:
+        ex = GoApiExecutor(self._client())
+        out = ex.execute("start_bot", {"bot_id": "W"})
+        self.assertTrue(out["executed"])
+        self.assertIn(("start", "W"), self.stub.bot_calls)
+
+    def test_stop_bot_calls_process_endpoint(self) -> None:
+        ex = GoApiExecutor(self._client())
+        ex.execute("stop_bot", {"bot_id": "Z"})
+        self.assertIn(("stop", "Z"), self.stub.bot_calls)
 
 
 class BotDraftWsTest(unittest.TestCase):

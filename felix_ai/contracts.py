@@ -83,6 +83,18 @@ WRITE_TOOLS = {
             "max_order_price": {"type": "string", "required": False},
         },
     },
+    "start_bot": {
+        "description": "启动指定 Bot 进程（拉取 /api/bots 配置盯价并触发交易，未经确认不得启动）",
+        "params": {
+            "bot_id": {"type": "string", "required": True, "enum": ["W", "X", "Y", "Z"]},
+        },
+    },
+    "stop_bot": {
+        "description": "停止指定 Bot 进程（未经确认不得停止）",
+        "params": {
+            "bot_id": {"type": "string", "required": True, "enum": ["W", "X", "Y", "Z"]},
+        },
+    },
 }
 
 ALL_TOOLS = {**READ_TOOLS, **WRITE_TOOLS}

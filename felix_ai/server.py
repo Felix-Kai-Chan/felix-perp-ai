@@ -246,6 +246,10 @@ def _describe(action: str, params: dict) -> str:
             if params.get(k):
                 parts.append("%s=%s" % (zh, params[k]))
         return "将更新 %s，确认后生效" % "，".join(parts)
+    if action == "start_bot":
+        return "将启动 Bot %s 进程（按 /api/bots 配置盯价并触发交易），确认后执行" % params.get("bot_id")
+    if action == "stop_bot":
+        return "将停止 Bot %s 进程，确认后执行" % params.get("bot_id")
     return action
 
 

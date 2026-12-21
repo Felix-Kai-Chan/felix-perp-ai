@@ -86,6 +86,10 @@ class GoApiExecutor:
             return self._cancel_order(params, idem_key, signed_order)
         if action == "update_bot_config":
             return self._update_bot_config(params, idem_key)
+        if action == "start_bot":
+            return self._start_bot(params, idem_key)
+        if action == "stop_bot":
+            return self._stop_bot(params, idem_key)
         raise ExecutorError("live 模式不支持动作：%s" % action)
 
     @staticmethod
@@ -242,6 +246,39 @@ class GoApiExecutor:
         except ApiError as e:
             raise ExecutorError(str(e)) from e
         return {"executed": True, "mode": self.mode, "action": "update_bot_config",
+                "params": params, "result": res}
+
+    @staticmethod
+    def _bot_id(params: Dict[str, Any]) -> str:
+        bot_id = str(params.get("bot_id") or "").strip().upper()
+        if bot_id not in ("W", "X", "Y", "Z"):
+            raise ExecutorError("bot_id 必须是 W/X/Y/Z")
+        return bot_id
+
+    def _start_bot(self, params: Dict[str, Any],
+                   idem_key: Optional[str]) -> Dict[str, Any]:
+        """POST /api/bots/{id}/start：真正拉起 Bot 子进程。
+
+        服务端会同时把配置开关置为 enabled=true，避免进程起来后立即因
+        enabled=false 退出；Bot 进程再按 /api/bots/{id} 的触发条件盯价下单。
+        """
+        bot_id = self._bot_id(params)
+        try:
+            res = self.client.post_json("/api/bots/" + bot_id + "/start", {}, timeout=15.0)
+        except ApiError as e:
+            raise ExecutorError("启动 Bot %s 失败：%s" % (bot_id, e)) from e
+        return {"executed": True, "mode": self.mode, "action": "start_bot",
+                "params": params, "result": res}
+
+    def _stop_bot(self, params: Dict[str, Any],
+                  idem_key: Optional[str]) -> Dict[str, Any]:
+        """POST /api/bots/{id}/stop：结束 Bot 子进程（并关闭配置开关）。"""
+        bot_id = self._bot_id(params)
+        try:
+            res = self.client.post_json("/api/bots/" + bot_id + "/stop", {}, timeout=15.0)
+        except ApiError as e:
+            raise ExecutorError("停止 Bot %s 失败：%s" % (bot_id, e)) from e
+        return {"executed": True, "mode": self.mode, "action": "stop_bot",
                 "params": params, "result": res}
 
     def _place_order(self, params: Dict[str, Any], idem_key: Optional[str],
