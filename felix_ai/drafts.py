@@ -89,6 +89,18 @@ class GoApiExecutor:
         raise ExecutorError("live 模式不支持动作：%s" % action)
 
     @staticmethod
+    def _friendly_api_error(err: str) -> str:
+        """把 Go 侧签名相关报错翻译成可读中文，避免用户面对原始 HTTP 400。"""
+        low = err.lower()
+        if "maker mismatch" in low:
+            return "签名账户与订单 maker 不一致：钱包实际用另一个账户签名了。请切换到登录账户（账户面板显示的那个）后重新签名。"
+        if "order expired" in low or "expired" in low:
+            return "撤单/下单签名已过期，请重新点击确认并尽快在钱包中签名。"
+        if "signature invalid" in low:
+            return "签名无效：请确认钱包用的是登录账户、且网络为 Sepolia。"
+        return err
+
+    @staticmethod
     def _to_1e8(value: Any) -> str:
         """人类可读小数（0.5 / 3200）→ Go 端要求的 1e8 精度整数字符串。"""
         text = str(value if value is not None else "").strip()
@@ -253,7 +265,7 @@ class GoApiExecutor:
         try:
             res = self.client.post_json("/api/orders", order, extra_headers=headers)
         except ApiError as e:
-            raise ExecutorError(str(e)) from e
+            raise ExecutorError(self._friendly_api_error(str(e))) from e
         return {"executed": True, "mode": self.mode, "action": "place_order",
                 "params": params, "order": order, "result": res}
 
@@ -288,7 +300,7 @@ class GoApiExecutor:
                 timeout=self.client.timeout, idem_key=idem_key,
             )
         except ApiError as e:
-            raise ExecutorError(str(e)) from e
+            raise ExecutorError(self._friendly_api_error(str(e))) from e
         return {"executed": True, "mode": self.mode, "action": "cancel_order",
                 "params": params, "result": res}
 
@@ -480,6 +492,11 @@ class DraftService:
                 verify_signed_order(draft, signed_order, address)
             except OrderMismatch as exc:
                 raise ConfirmRejected(str(exc)) from exc
+        # 撤单：签名账号必须与登录账号一致，避免 MetaMask 多账户时误签他人账户的订单
+        if draft.get("action") == "cancel_order" and signed_order:
+            signer = str(signed_order.get("maker") or "")
+            if address and signer.lower() != address.lower():
+                raise ConfirmRejected("签名账号与登录账号不一致，请用登录账号（%s）在钱包中签名后再确认。" % address)
         self._transition(draft_id, state.PENDING, state.CONFIRMED, None)
         self.store.audit(draft_id, user, "confirmed", {})
 
