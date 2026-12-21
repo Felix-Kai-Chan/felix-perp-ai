@@ -23,6 +23,10 @@ ADDR = "0x1111111111111111111111111111111111111111"
 
 
 class FakeClient:
+    base_url = "http://fake"
+    token = ""
+    timeout = 20.0
+
     def __init__(self, response: Any = None, error: str | None = None):
         self.response = response
         self.error = error
@@ -37,6 +41,17 @@ class FakeClient:
         if self.error:
             raise ApiError(self.error)
         return self.response
+
+    def cancel_order(self, *, order_id, maker, sig, nonce, expiry, timeout=None, token=None,
+                     idem_key=None):
+        self.calls += 1
+        self.last_body = {
+            "order_id": order_id, "maker": maker, "sig": sig, "nonce": nonce, "expiry": expiry,
+        }
+        self.last_headers = {}
+        if self.error:
+            raise ApiError(self.error)
+        return {"ok": True, "cancelled": order_id}
 
 
 def place_order_params(**over) -> dict:
@@ -97,10 +112,16 @@ class GoApiExecutorTest(unittest.TestCase):
             GoApiExecutor(client).execute("place_order", place_order_params(),
                                           signed_order=signed_order())  # type: ignore[arg-type]
 
-    def test_cancel_not_supported_live(self) -> None:
-        with self.assertRaises(ExecutorError):
-            GoApiExecutor(FakeClient()).execute("cancel_order", {"user": ADDR, "order_id": "1"},
-                                                signed_order=signed_order())  # type: ignore[arg-type]
+    def test_cancel_forwards_to_go_api(self) -> None:
+        client = FakeClient({"status": "accepted"})
+        out = GoApiExecutor(client).execute("cancel_order",
+                                            {"user": ADDR, "order_id": "ord-123"},
+                                            signed_order=signed_order(order_id="ord-123"))  # type: ignore[arg-type]
+        self.assertTrue(out["executed"])
+        self.assertEqual(out["result"]["ok"], True)
+        self.assertEqual(client.last_body["order_id"], "ord-123")
+        self.assertEqual(client.last_body["maker"], ADDR)
+        self.assertEqual(client.last_body["sig"], "0x" + "11" * 65)
 
     def test_unknown_action_raises(self) -> None:
         with self.assertRaises(ExecutorError):

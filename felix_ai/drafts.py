@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import time
 import uuid
 from decimal import Decimal, InvalidOperation
@@ -82,7 +83,7 @@ class GoApiExecutor:
         if action == "place_order":
             return self._place_order(params, idem_key, signed_order)
         if action == "cancel_order":
-            raise ExecutorError("撤单需要完整签名链，当前仅支持在订单面板操作")
+            return self._cancel_order(params, idem_key, signed_order)
         if action == "update_bot_config":
             return self._update_bot_config(params, idem_key)
         raise ExecutorError("live 模式不支持动作：%s" % action)
@@ -119,6 +120,50 @@ class GoApiExecutor:
     )
     _BOT_BOOL_FIELDS = ("enabled", "buy_trigger_enabled", "sell_trigger_enabled")
 
+    def _resolve_order_id(self, order_id: str, params: Dict[str, Any], user: str) -> str:
+        """若 order_id 不是真实订单号（如"BTC 0.5 3200"描述），匹配账户开放订单返回真实 order_id。
+
+        Go 订单没有 base/symbol 字段，价格与数量为 1e8 缩放整数字符串
+        （price / original_qty / remaining_qty），因此按价格+数量匹配。
+        """
+        if re.match(r'^(ord[-_][A-Za-z0-9]+|[0-9a-fA-F]{8,}|[0-9]{6,})$', order_id):
+            return order_id
+        try:
+            from .providers.mock import MockProvider
+            nums = [float(m) for m in MockProvider._NUM_IN_TEXT.findall(order_id)]
+        except Exception:
+            nums = []
+        price_c = [n for n in nums if n > 1000]
+        qty_c = [n for n in nums if 0 < n <= 1000]
+        price_scale = str(int(price_c[0] * 100000000)) if price_c else None
+        qty_scale = str(int(qty_c[0] * 100000000)) if qty_c else None
+        if not price_scale and not qty_scale:
+            return order_id  # 无法解析，原样交给 Go 报错
+
+        try:
+            resp = self.client.get_json("/api/orders", {"user": user, "status": "OPEN"}, timeout=5.0)
+        except ApiError as e:
+            raise ExecutorError("查询开放订单失败：%s" % e)
+        orders = resp.get("orders") if isinstance(resp, dict) else resp
+        orders = orders or []
+
+        def _matches(o: Dict[str, Any]) -> bool:
+            if price_scale and str(o.get("price") or "") != price_scale:
+                return False
+            if qty_scale:
+                rem = str(o.get("remaining_qty") or o.get("original_qty") or "")
+                orig = str(o.get("original_qty") or "")
+                if qty_scale not in (rem, orig):
+                    return False
+            return True
+
+        matches = [o for o in orders if _matches(o)]
+        if not matches:
+            raise ExecutorError("账户 %s 没有匹配该价格/数量的开放订单可撤销，请确认价格/数量或订单号。" % user)
+        if len(matches) == 1:
+            return str(matches[0].get("order_id") or matches[0].get("id"))
+        raise ExecutorError("账户 %s 有多个匹配的开放订单，请给出具体订单号再撤单。" % user)
+
     def _update_bot_config(self, params: Dict[str, Any],
                            idem_key: Optional[str]) -> Dict[str, Any]:
         """把草稿里的 patch 合并进现有 Bot 配置后 PUT /api/bots/{id}。
@@ -135,6 +180,9 @@ class GoApiExecutor:
             raise ExecutorError(str(e)) from e
         merged: Dict[str, Any] = dict(current)
         merged["bot_id"] = bot_id
+
+        # 先把用户本次提交的 patch 合并进 merged（bool/价格/数量/字符串），
+        # 这样后续的默认补全和 order_qty 校验都基于“现有配置 + 本次 patch”的合并态。
         for key, value in params.items():
             if key == "bot_id":
                 continue
@@ -144,6 +192,27 @@ class GoApiExecutor:
                 merged[key] = self._to_1e18(value)
             else:
                 merged[key] = str(value)
+
+        # 触发方向/类型/限价若未给，按“买入低于等于/市价/限价=触发价；卖出高于等于/市价/限价=触发价”补全默认，
+        # 避免 Go Validate 因缺字段返回 400（MARKET 触发以 IOC 限价单执行，limit_price 为执行上限，必须给正数）。
+        side_dir_default = {"buy_": ("BELOW_OR_EQUAL", "MARKET"), "sell_": ("ABOVE_OR_EQUAL", "MARKET")}
+        for side_prefix, (dflt_dir, dflt_type) in side_dir_default.items():
+            if str(merged.get(side_prefix + "trigger_enabled") or "").strip().lower() in ("true", "1", "yes", "on"):
+                merged.setdefault(side_prefix + "trigger_direction", dflt_dir)
+                merged.setdefault(side_prefix + "trigger_order_type", dflt_type)
+                tp = merged.get(side_prefix + "trigger_price") or params.get(side_prefix + "trigger_price")
+                lp = merged.get(side_prefix + "limit_price") or params.get(side_prefix + "limit_price")
+                if tp:
+                    merged.setdefault(side_prefix + "limit_price", tp)
+                if lp:
+                    merged.setdefault(side_prefix + "trigger_price", lp)
+
+        # order_qty 由用户明确给出，AI 不编造数量；缺失直接拒绝，提示用户补数量。
+        # 检查合并后的 merged（含现有配置），若已有 order_qty 则无需再给。
+        for side_prefix in ("buy_", "sell_"):
+            if str(merged.get(side_prefix + "trigger_enabled") or "").strip().lower() in ("true", "1", "yes", "on"):
+                if not str(merged.get(side_prefix + "order_qty") or "").strip():
+                    raise ExecutorError(side_prefix.capitalize() + "触发已开启，请补充下单数量（如“买入数量 0.1”）。")
         try:
             res = self.client.put_json("/api/bots/" + bot_id, merged)
         except ApiError as e:
@@ -187,6 +256,41 @@ class GoApiExecutor:
             raise ExecutorError(str(e)) from e
         return {"executed": True, "mode": self.mode, "action": "place_order",
                 "params": params, "order": order, "result": res}
+
+    def _cancel_order(self, params: Dict[str, Any], idem_key: Optional[str],
+                      signed_order: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """DELETE /api/orders，撤单签名由前端钱包提供（signed_order）。
+
+        需要 order_id / maker / sig / nonce / expiry，由前端 eth_signTypedData_v4
+        CancelOrder 载荷产出，Python 侧不碰私钥。
+        """
+        signed = dict(signed_order or {})
+        order_id = str(signed.get("order_id") or params.get("order_id") or "").strip()
+        maker = str(signed.get("maker") or params.get("user") or "")
+        sig = str(signed.get("signature") or "")
+        nonce = str(signed.get("nonce") or params.get("nonce") or uuid.uuid4().hex)
+        expiry = str(signed.get("expiry") or params.get("expiry") or "")
+        if not expiry:
+            expiry = str(int(time.time() + 3600))
+        if not order_id:
+            raise ExecutorError("撤单缺少 order_id")
+        if not maker:
+            raise ExecutorError("撤单缺少 maker 账户")
+        if not sig:
+            raise ExecutorError("撤单缺少签名，请先在钱包中确认")
+        # 若用户给的不是完整 order_id，而是资产/价格/数量描述（如"撤单 BTC 0.5 3200"），
+        # 则去账户开放订单里按“资产+价格+数量”匹配，拿到真实 order_id 再撤单。
+        order_id = self._resolve_order_id(order_id, params, maker)
+        try:
+            res = self.client.cancel_order(
+                order_id=order_id, maker=maker, sig=sig,
+                nonce=nonce, expiry=expiry, token=self.client.token,
+                timeout=self.client.timeout, idem_key=idem_key,
+            )
+        except ApiError as e:
+            raise ExecutorError(str(e)) from e
+        return {"executed": True, "mode": self.mode, "action": "cancel_order",
+                "params": params, "result": res}
 
 
 class DraftStore(Protocol):

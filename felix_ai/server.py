@@ -700,13 +700,14 @@ def make_handler(cfg: Config, provider: LLMProvider,
             signed_order = {k: payload[k] for k in (
                 "signature", "nonce", "expiry", "client_order_id",
                 "maker", "taker", "symbol", "base_token", "quote_token",
-                "is_long", "price", "qty", "fee_rate", "tif",
+                "is_long", "price", "qty", "fee_rate", "tif", "order_id",
             ) if k in payload and payload[k] not in (None, "")}
-            # live 模式下单前要求钱包签名；dry_run 演示模式不执行真实下单，无需签名。
+            # live 模式下单/撤单前要求钱包签名；dry_run 演示模式不执行真实操作，无需签名。
             if (cfg.ai_write_mode == "live" and draft
-                    and draft.get("action") == "place_order" and not signed_order):
+                    and draft.get("action") in ("place_order", "cancel_order")
+                    and not signed_order):
                 return {"type": "error", "draft_id": draft_id,
-                        "error": "请先在钱包中签名这笔订单", "ts": ts}
+                        "error": "请先在钱包中签名这笔操作", "ts": ts}
             bound_addr = str(bound.address).lower() if (bound and getattr(bound, "address", None)) else None
             try:
                 out = svc.confirm(draft_id, signed_order=signed_order, address=bound_addr)

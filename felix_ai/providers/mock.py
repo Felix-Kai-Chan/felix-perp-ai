@@ -93,17 +93,16 @@ class MockProvider:
         if toks is None:
             return None
         addr = self._addr(body)
-        order_id = None
-        for tok in toks:
-            if addr and tok == addr:
-                continue
-            if tok.lower() in ("order", "订单"):
-                continue
-            if re.match(r"^[A-Za-z0-9:_-]{3,}$", tok):
-                order_id = tok
-                break
-        if not order_id:
+        toks = [t for t in toks if not (addr and t == addr) and t.lower() not in ("order", "订单")]
+        if not toks:
             return None
+        # 真实订单号（ord-*/长哈希/纯数字）直接用；否则把“BTC 0.5 3200”这类描述整段保留，
+        # 交给服务端按资产/价格/数量匹配开放订单。
+        real_ids = [t for t in toks if re.match(r"^(ord[-_][A-Za-z0-9]+|[0-9a-fA-F]{8,}|[0-9]{6,})$", t)]
+        if real_ids:
+            order_id = real_ids[0]
+        else:
+            order_id = " ".join(toks)
         # 地址可选：登录用户由服务端用会话地址补全，未登录时会得到友好的登录提示。
         params = {"order_id": order_id}
         if addr:
@@ -150,6 +149,14 @@ class MockProvider:
             return dict(last_intent)
         return None
 
+    def _num_after(self, kw: str, body: str) -> Optional[str]:
+        """关键字后紧跟的第一个数字（如"买入触发价设成 45000"取 45000）。"""
+        idx = body.find(kw)
+        if idx < 0:
+            return None
+        m = _NUM_IN_TEXT.search(body[idx + len(kw):])
+        return m.group(0) if m else None
+
     def _parse_bot_config(self, body: str) -> Optional[dict]:
         """解析 Bot 配置意图："把 W 号 bot 的买入触发价设成 45000" / "开启 X bot"。"""
         low = body.lower()
@@ -177,12 +184,15 @@ class MockProvider:
         elif re.search(r"卖出|sell", body, re.I):
             side_prefix = "sell_"
 
-        # 触发价
+        # 触发价（开启触发时，默认把限价等同于触发价，方向/类型给合理缺省）
         if re.search(r"触发价", body) and side_prefix:
-            num = _NUM_IN_TEXT.search(body)
+            num = self._num_after("触发价", body)
             if num:
-                params[side_prefix + "trigger_price"] = num.group(0)
+                params[side_prefix + "trigger_price"] = num
                 params[side_prefix + "trigger_enabled"] = "true"
+                params.setdefault(side_prefix + "trigger_direction", "BELOW_OR_EQUAL" if side_prefix == "buy_" else "ABOVE_OR_EQUAL")
+                params.setdefault(side_prefix + "trigger_order_type", "MARKET")
+                params.setdefault(side_prefix + "limit_price", num)
 
         # 方向
         if re.search(r"方向", body) and side_prefix:
@@ -200,28 +210,70 @@ class MockProvider:
 
         # 限价
         if re.search(r"限价", body) and side_prefix:
-            num = _NUM_IN_TEXT.search(body)
+            num = self._num_after("限价", body)
             if num:
-                params[side_prefix + "limit_price"] = num.group(0)
+                params[side_prefix + "limit_price"] = num
 
-        # 下单数量
+        # 下单数量（"数量" 关键字后的数字；避免把触发价的数字错当成数量）
         if re.search(r"数量", body) and side_prefix:
-            num = _NUM_IN_TEXT.search(body)
+            num = self._num_after("数量", body)
             if num:
-                params[side_prefix + "order_qty"] = num.group(0)
+                params[side_prefix + "order_qty"] = num
 
-        # 阈值区间
+        # 阈值区间（"最小订单数量" 等关键字后的数字）
         for zh, key in (("最小订单数量", "min_order_qty"), ("最大订单数量", "max_order_qty"),
                         ("最小订单价格", "min_order_price"), ("最大订单价格", "max_order_price")):
             if zh in body:
-                num = _NUM_IN_TEXT.search(body)
+                num = self._num_after(zh, body)
                 if num:
-                    params[key] = num.group(0)
+                    params[key] = num
 
         # 只有 bot_id 或只有开关之外的字段才认为意图成立
         if len(params) <= 1:
             return None
         return {"action": "update_bot_config", "params": params}
+
+    def _parse_place_natural(self, body: str) -> Optional[dict]:
+        """宽松的下单意图解析：支持"帮我在46000买入1BTC"、"在46000买入1 BTC"等中文语序。
+
+        不强制"下单"/"place"开头，也不要求数字与币种分开写（"1BTC" 可识别）。
+        价格/数量按大小启发式区分：>1000 通常为价格，<=1000 通常为数量。
+        """
+        side = None
+        for kw, s in _SIDE_MAP.items():
+            if kw.lower() in body.lower():
+                side = s
+                break
+        if side is None:
+            return None
+        base = None
+        upper = body.upper()
+        for sym in _SYMBOLS:
+            if sym in upper:
+                base = sym
+                break
+        if base is None:
+            return None
+        num_strs = _NUM_IN_TEXT.findall(body)
+        if len(num_strs) < 2:
+            return None
+        # 启发式区分价格与数量：>1000 通常为价格，<=1000 通常为数量。
+        # 保留原始字符串，避免 1 变成 1.0 这种浮点噪声。
+        pairs = [(m, float(m)) for m in num_strs]
+        price_candidates = [m for m, v in pairs if v > 1000]
+        qty_candidates = [m for m, v in pairs if 0 < v <= 1000]
+        if price_candidates and qty_candidates:
+            price = price_candidates[0]
+            qty = qty_candidates[0]
+        else:
+            # 兜底：按出现顺序，前一个为价格，后一个为数量
+            price = num_strs[0]
+            qty = num_strs[1]
+        addr = self._addr(body)
+        params: Dict[str, Any] = {"base": base, "side": side, "qty": qty, "price": price}
+        if addr:
+            params["user"] = addr
+        return {"action": "place_order", "params": params}
 
     def parse_intent(self, text: str,
                      history: Optional[List[dict]] = None) -> Optional[dict]:
@@ -235,6 +287,10 @@ class MockProvider:
         # 写意图优先（必须生成草稿，不直接执行）
         if "下单" in body or re.search(r"\bplace\b", body, re.I):
             return self._parse_place(body)
+        # 自然语言下单（不强制"下单"/"place"开头，如"帮我在46000买入1BTC"）
+        natural_place = self._parse_place_natural(body)
+        if natural_place:
+            return natural_place
         if "撤单" in body or re.search(r"\bcancel\b", body, re.I):
             return self._parse_cancel(body)
 

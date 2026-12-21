@@ -72,6 +72,36 @@ class ApiClient:
                  extra_headers: dict | None = None) -> Any:
         return self._write_json("PUT", path, body, timeout, token, extra_headers)
 
+    def cancel_order(self, *, order_id: str, maker: str, sig: str, nonce: str,
+                     expiry: str, timeout: float | None = None,
+                     token: str | None = None, idem_key: str | None = None) -> Any:
+        """DELETE /api/orders，撤单签名（sig/nonce/expiry）由前端钱包提供。"""
+        params = [("id", order_id), ("maker", maker), ("sig", sig),
+                  ("nonce", nonce), ("expiry", expiry)]
+        query = "&".join("%s=%s" % (quote(str(k)), quote(str(v))) for k, v in params)
+        url = self.base_url + "/api/orders?" + query
+        headers = {"Accept": "application/json"}
+        tok = self.token if token is None else token.strip()
+        if tok:
+            headers["Authorization"] = "Bearer " + tok
+        req = Request(url, headers=headers, method="DELETE")
+        try:
+            with urlopen(req, timeout=timeout or self.timeout) as resp:
+                raw = resp.read().decode("utf-8")
+        except HTTPError as e:
+            bodyerr = e.read().decode("utf-8", "replace")[:300]
+            raise ApiError("HTTP %s for %s: %s" % (e.code, "/api/orders", bodyerr)) from e
+        except URLError as e:
+            raise ApiError("cannot reach api %s: %s" % (url, e.reason)) from e
+        except OSError as e:
+            raise ApiError("network error for %s: %s" % ("/api/orders", e)) from e
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except ValueError as e:
+            raise ApiError("bad json from %s: %s" % ("/api/orders", e)) from e
+
     def _write_json(self, method: str, path: str, body: dict | None,
                     timeout: float | None, token: str | None,
                     extra_headers: dict | None) -> Any:
