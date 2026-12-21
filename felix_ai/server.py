@@ -666,6 +666,11 @@ def make_handler(cfg: Config, provider: LLMProvider,
                       "result": result, "say": said, "ts": int(time.time())})
                 return
 
+            try:
+                params = self._resolve_cancel_params(action, params, session)
+            except drafts.DraftError as e:
+                send({"type": "error", "id": rid, "action": action, "error": str(e), "ts": int(time.time())})
+                return
             user = str(params.get("user") or "")
             if not user and session is not None:
                 user = str(getattr(session, "address", "") or "")
@@ -745,6 +750,26 @@ def make_handler(cfg: Config, provider: LLMProvider,
                 return api_client
             return ApiClient(api_client.base_url, timeout=api_client.timeout,
                              token=session.token)
+
+        def _resolve_cancel_params(self, action: str, params: dict, session: Any) -> dict:
+            """撤单：把描述（如"44000 BTC的做空"）在**生成草稿时**就解析成真实 order_id。
+
+            这样草稿展示、前端签名、后端验证三处用的是同一个订单号，
+            避免前端对描述做 keccak、后端对真实 ID 做 keccak 导致签名恢复出错误地址。
+            """
+            if action != "cancel_order":
+                return params
+            oid = str(params.get("order_id") or "").strip()
+            if not oid:
+                return params
+            user = str(params.get("user") or "") or str(getattr(session, "address", "") or "")
+            try:
+                resolved = drafts.GoApiExecutor(self._client_for(session))._resolve_order_id(oid, params, user)
+            except drafts.ExecutorError as e:
+                raise drafts.DraftError(str(e)) from e
+            if resolved and resolved != oid:
+                return {**params, "order_id": resolved}
+            return params
 
         def _prefill(self, intent: dict, session: Any, client_user: Optional[str] = None) -> Any:
             """在**校验之前**把 user 填成登录地址。
@@ -840,6 +865,11 @@ def make_handler(cfg: Config, provider: LLMProvider,
                 }
 
             # 写操作：只生成草稿，等待用户 confirm。
+            try:
+                params = self._resolve_cancel_params(action, params, session)
+            except drafts.DraftError as e:
+                MEMORY.append(hist_key, "user", text)
+                return {"type": "error", "action": action, "error": str(e), "ts": ts}
             user = str(params.get("user") or "")
             if not user and session is not None:
                 user = str(getattr(session, "address", "") or "")
