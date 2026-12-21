@@ -34,6 +34,9 @@ class FakeClient:
         self.last_headers: Dict[str, str] | None = None
         self.calls = 0
 
+    def get_json(self, path, params=None, timeout=None, token=None):
+        return self.response
+
     def post_json(self, path, body=None, timeout=None, token=None, extra_headers=None):
         self.calls += 1
         self.last_body = body
@@ -122,6 +125,26 @@ class GoApiExecutorTest(unittest.TestCase):
         self.assertEqual(client.last_body["order_id"], "ord-123")
         self.assertEqual(client.last_body["maker"], ADDR)
         self.assertEqual(client.last_body["sig"], "0x" + "11" * 65)
+
+    def test_cancel_resolves_descriptive_order_id(self) -> None:
+        # "撤单 43000 BTC的做空"：按开放订单 price/qty（1e8 缩放）匹配到真实 order_id
+        client = FakeClient({"orders": [{
+            "order_id": "real-43000",
+            "side": "sell",
+            "price": "4300000000000",      # 43000 * 1e8
+            "original_qty": "100000000",   # 1 * 1e8
+            "remaining_qty": "100000000",
+            "status": "OPEN",
+        }]})
+        rid = GoApiExecutor(client)._resolve_order_id(
+            "43000 BTC的做空。", {"user": ADDR}, ADDR)
+        self.assertEqual(rid, "real-43000")
+
+    def test_cancel_no_open_order_raises(self) -> None:
+        client = FakeClient({"orders": []})
+        with self.assertRaises(ExecutorError):
+            GoApiExecutor(client)._resolve_order_id(
+                "43000 BTC的做空。", {"user": ADDR}, ADDR)
 
     def test_unknown_action_raises(self) -> None:
         with self.assertRaises(ExecutorError):

@@ -129,8 +129,8 @@ class GoApiExecutor:
         if re.match(r'^(ord[-_][A-Za-z0-9]+|[0-9a-fA-F]{8,}|[0-9]{6,})$', order_id):
             return order_id
         try:
-            from .providers.mock import MockProvider
-            nums = [float(m) for m in MockProvider._NUM_IN_TEXT.findall(order_id)]
+            from felix_ai.providers.mock import _NUM_IN_TEXT
+            nums = [float(m) for m in _NUM_IN_TEXT.findall(order_id)]
         except Exception:
             nums = []
         price_c = [n for n in nums if n > 1000]
