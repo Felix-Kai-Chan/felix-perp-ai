@@ -159,6 +159,14 @@ class GoApiExecutor:
         orders = resp.get("orders") if isinstance(resp, dict) else resp
         orders = orders or []
 
+        # 解析方向（做空/卖出 → sell，做多/买入 → buy），缩小匹配范围
+        side = None
+        low_order = order_id.lower()
+        if "做空" in order_id or "卖出" in order_id or low_order == "sell" or "sell" in low_order.split():
+            side = "sell"
+        elif "做多" in order_id or "买入" in order_id or low_order == "buy" or "buy" in low_order.split():
+            side = "buy"
+
         def _matches(o: Dict[str, Any]) -> bool:
             if price_scale and str(o.get("price") or "") != price_scale:
                 return False
@@ -167,6 +175,8 @@ class GoApiExecutor:
                 orig = str(o.get("original_qty") or "")
                 if qty_scale not in (rem, orig):
                     return False
+            if side and str(o.get("side") or "").lower() != side:
+                return False
             return True
 
         matches = [o for o in orders if _matches(o)]
@@ -174,7 +184,9 @@ class GoApiExecutor:
             raise ExecutorError("账户 %s 没有匹配该价格/数量的开放订单可撤销，请确认价格/数量或订单号。" % user)
         if len(matches) == 1:
             return str(matches[0].get("order_id") or matches[0].get("id"))
-        raise ExecutorError("账户 %s 有多个匹配的开放订单，请给出具体订单号再撤单。" % user)
+        # 多个相同订单时，取最新提交的那笔（用户刚下的）
+        matches.sort(key=lambda o: str(o.get("created_at") or ""), reverse=True)
+        return str(matches[0].get("order_id") or matches[0].get("id"))
 
     def _update_bot_config(self, params: Dict[str, Any],
                            idem_key: Optional[str]) -> Dict[str, Any]:
