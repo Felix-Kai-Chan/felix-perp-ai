@@ -260,6 +260,11 @@ def _describe(action: str, params: dict) -> str:
 AI_PRECOMMIT_LEVERAGE = 10
 AI_PRECOMMIT_MMR = Decimal("0.005")  # 0.5%，万倍基准 50/10000
 
+# 与 felix-perp-orderbook/pkg/types/order.go 的 MinPrice1e8 / MaxPrice1e8 一致（1e8 标度 → 人读 USDT）。
+# Go API 会拒绝区间外的订单，这里在下单草稿里先给出可见预警。
+AI_MIN_PRICE_USDT = Decimal("100")
+AI_MAX_PRICE_USDT = Decimal("150000")
+
 
 def _dec_str(value: Any) -> str:
     """Decimal → 不带科学计数法、去掉多余尾零的普通十进制字符串。"""
@@ -384,6 +389,9 @@ def _precheck_order(client: ApiClient, params: dict) -> Optional[dict]:
             "required_margin_usdt": _dec_str(required),
             "available_usdt": _dec_str(available) if available is not None else None,
             "can_open": can_open,
+            "price_in_range": AI_MIN_PRICE_USDT <= price <= AI_MAX_PRICE_USDT,
+            "price_min_usdt": _dec_str(AI_MIN_PRICE_USDT),
+            "price_max_usdt": _dec_str(AI_MAX_PRICE_USDT),
             "est_liq_price": _dec_str(est_liq) if est_liq is not None else None,
             "current_liq_price": _dec_str(ex_liq) if ex_liq is not None else None,
             "post_avg_price": _dec_str(post_avg),

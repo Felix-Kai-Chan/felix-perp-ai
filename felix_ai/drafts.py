@@ -94,8 +94,15 @@ class GoApiExecutor:
 
     @staticmethod
     def _friendly_api_error(err: str) -> str:
-        """把 Go 侧签名相关报错翻译成可读中文，避免用户面对原始 HTTP 400。"""
+        """把 Go 侧签名/参数报错翻译成可读中文，避免用户面对原始 HTTP 400。"""
         low = err.lower()
+        if "outside configured market range" in low:
+            # 区间来自 felix-perp-orderbook/pkg/types/order.go 的 MinPrice1e8 / MaxPrice1e8（1e8 标度）
+            return "价格超出允许范围（100 ~ 150,000 USDT）：请检查数量和价格是否填反，把价格改到区间内再试。"
+        if "price must be a positive decimal integer" in low or "price must be positive" in low:
+            return "价格无效：请填写大于 0 的价格（如 45000）。"
+        if "qty must be a positive decimal integer" in low or "qty must be positive" in low:
+            return "数量无效：请填写大于 0 的数量（如 0.4）。"
         if "maker mismatch" in low:
             return "签名账户与订单 maker 不一致：钱包实际用另一个账户签名了。请切换到登录账户（账户面板显示的那个）后重新签名。"
         if "order expired" in low or "expired" in low:

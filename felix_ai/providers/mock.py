@@ -3,7 +3,7 @@
 支持：
 - 只读意图：查价 / 查持仓 / 查强平 <地址> / 查余额 <地址> / 查费率
 - 写意图（仅生成草稿，绝不直接执行）：
-    下单 <buy|sell|买入|卖出> <BASE> <qty> <price> <地址>
+    下单 <buy|sell|买入|卖出> [<BASE>] <qty> <price> <地址>（数量/价格顺序可互换，按量级识别）
     撤单 <order_id> <地址>
 真实 LLM（批次5）会替换这里的规则解析，但输出的意图结构保持一致。
 """
@@ -62,6 +62,22 @@ class MockProvider:
                 return body[idx + len(kw):].replace(",", " ").split()
         return None
 
+    @staticmethod
+    def _pick_price_qty(nums: List[str]) -> Optional[tuple]:
+        """按量级把数字区分成 (qty, price)：>1000 通常是价格，<=1000 通常是数量。
+
+        「下单 buy 45000 0.4 BTC」与「下单 buy BTC 0.4 45000」都应解析成
+        qty=0.4 / price=45000。两个数字落在同一量级时无法判断，返回 None，
+        由调用方按各自的书写顺序兜底（_parse_place 默认 qty 在前）。
+        """
+        if len(nums) < 2:
+            return None
+        price_candidates = [m for m in nums if float(m) > 1000]
+        qty_candidates = [m for m in nums if 0 < float(m) <= 1000]
+        if price_candidates and qty_candidates:
+            return qty_candidates[0], price_candidates[0]
+        return None
+
     def _parse_place(self, body: str) -> Optional[dict]:
         toks = self._tokens_after(body, ["下单", "place order", "place"])
         if toks is None:
@@ -83,7 +99,11 @@ class MockProvider:
                 continue
         if side is None or base is None or len(nums) < 2:
             return None
-        params = {"base": base, "side": side, "qty": nums[0], "price": nums[1]}
+        # 不假设用户先写数量再写价格：按量级区分（与 _parse_place_natural 一致），
+        # 同量级时才按文档约定的「数量在前、价格在后」兜底。
+        picked = self._pick_price_qty(nums)
+        qty, price = picked if picked else (nums[0], nums[1])
+        params = {"base": base, "side": side, "qty": qty, "price": price}
         if addr:
             params["user"] = addr
         return {"action": "place_order", "params": params}
@@ -285,12 +305,9 @@ class MockProvider:
             return None
         # 启发式区分价格与数量：>1000 通常为价格，<=1000 通常为数量。
         # 保留原始字符串，避免 1 变成 1.0 这种浮点噪声。
-        pairs = [(m, float(m)) for m in num_strs]
-        price_candidates = [m for m, v in pairs if v > 1000]
-        qty_candidates = [m for m, v in pairs if 0 < v <= 1000]
-        if price_candidates and qty_candidates:
-            price = price_candidates[0]
-            qty = qty_candidates[0]
+        picked = self._pick_price_qty(num_strs)
+        if picked:
+            qty, price = picked
         else:
             # 兜底：按出现顺序，前一个为价格，后一个为数量
             price = num_strs[0]

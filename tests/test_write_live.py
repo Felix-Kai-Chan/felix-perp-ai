@@ -115,6 +115,18 @@ class GoApiExecutorTest(unittest.TestCase):
             GoApiExecutor(client).execute("place_order", place_order_params(),
                                           signed_order=signed_order())  # type: ignore[arg-type]
 
+    def test_price_out_of_range_error_is_friendly(self) -> None:
+        client = FakeClient(
+            error="HTTP 400 for /api/orders: invalid request: "
+                  "BTC-PERP price outside configured market range")
+        with self.assertRaises(ExecutorError) as ctx:
+            GoApiExecutor(client).execute("place_order", place_order_params(price="0.4", qty="45000"),
+                                          signed_order=signed_order())  # type: ignore[arg-type]
+        msg = str(ctx.exception)
+        self.assertIn("价格超出允许范围", msg)
+        self.assertIn("100", msg)
+        self.assertIn("150,000", msg)
+
     def test_cancel_forwards_to_go_api(self) -> None:
         client = FakeClient({"status": "accepted"})
         out = GoApiExecutor(client).execute("cancel_order",

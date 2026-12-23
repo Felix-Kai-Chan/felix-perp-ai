@@ -86,6 +86,24 @@ class MockIntentTest(unittest.TestCase):
         out = self.p.parse_intent("下单 买入 ETH 1 3000 %s" % LONG)
         self.assertEqual(out["params"]["side"], "buy")
 
+    def test_place_order_price_before_qty(self) -> None:
+        # 用户口述「下单 buy 45000 0.4 BTC」：价格在前、数量在后、币种在最后也要认对
+        out = self.p.parse_intent("下单 buy 45000 0.4 BTC")
+        self.assertEqual(out["action"], "place_order")
+        self.assertEqual(out["params"], {
+            "base": "BTC", "side": "buy", "qty": "0.4", "price": "45000"})
+
+    def test_place_order_price_before_qty_with_address(self) -> None:
+        out = self.p.parse_intent("下单 sell 50000 1.5 ETH %s" % LONG)
+        self.assertEqual(out["params"], {
+            "user": LONG, "base": "ETH", "side": "sell", "qty": "1.5", "price": "50000"})
+
+    def test_place_order_same_magnitude_keeps_qty_first(self) -> None:
+        # 两个数同量级无法按大小区分，按文档约定「数量在前、价格在后」兜底
+        out = self.p.parse_intent("下单 buy ETH 0.5 800")
+        self.assertEqual(out["params"]["qty"], "0.5")
+        self.assertEqual(out["params"]["price"], "800")
+
     def test_place_order_missing_price(self) -> None:
         self.assertIsNone(self.p.parse_intent("下单 buy ETH 0.5 %s" % LONG))
 

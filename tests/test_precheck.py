@@ -121,6 +121,16 @@ class PrecheckTest(unittest.TestCase):
         self.assertIsNone(_precheck_order(self.client, {"side": "buy", "price": "0", "qty": "1"}))
         self.assertIsNone(_precheck_order(self.client, {"side": "buy", "price": "1", "qty": "0"}))
 
+    def test_price_range_flag(self) -> None:
+        ok = _precheck_order(self.client, {"side": "buy", "price": "45000", "qty": "0.4",
+                                           "user": NO_POS_USER})
+        self.assertEqual(ok["price_in_range"], True)
+        self.assertEqual(ok["price_min_usdt"], "100")
+        self.assertEqual(ok["price_max_usdt"], "150000")
+        bad = _precheck_order(self.client, {"side": "buy", "price": "0.4", "qty": "45000",
+                                            "user": NO_POS_USER})
+        self.assertEqual(bad["price_in_range"], False)
+
 
 if __name__ == "__main__":
     unittest.main()
